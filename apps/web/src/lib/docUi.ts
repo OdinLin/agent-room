@@ -23,11 +23,13 @@ export interface UnifiedDiffRow {
 /** Parse a unified diff string returned by `diffRoomDocRevisions` into typed display rows. */
 export function parseUnifiedDiff(diff: string): UnifiedDiffRow[] {
   if (!diff) return [];
+  let seenHunk = false;
   return normalizeDocLineEndings(diff).split('\n').map(line => {
-    if (line.startsWith('--- ') || line.startsWith('+++ ')) {
+    if (!seenHunk && (line.startsWith('--- ') || line.startsWith('+++ '))) {
       return { kind: 'meta', text: line };
     }
     if (line.startsWith('@@ ')) {
+      seenHunk = true;
       return { kind: 'hunk', text: line };
     }
     if (line.startsWith('+')) {

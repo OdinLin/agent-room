@@ -1,10 +1,9 @@
-import { useRef, useState, useEffect, useCallback, useMemo, useDeferredValue, type ClipboardEvent, type DragEvent } from 'react';
+import { Suspense, lazy, useRef, useState, useEffect, useCallback, useMemo, useDeferredValue, type ClipboardEvent, type DragEvent } from 'react';
 import { useParams, useNavigate, useLocation } from 'react-router-dom';
 import { useRoom } from '../hooks/useRoom.js';
 import { useTaskBoard } from '../hooks/useTaskBoard.js';
-import { useRoomDocs } from '../hooks/useRoomDocs.js';
+import { useRoomDocCount } from '../hooks/useRoomDocCount.js';
 import { Bubble, MentionNamesProvider, ambiguousParticipantNames, countBubbleMatches } from '../components/Bubble.js';
-import { RoomDocsPane } from '../components/RoomDocsPane.js';
 import { insertMentionText, mentionCandidates as findMentionCandidates, mentionQueryAt, mentionRoleLabel } from '../lib/mentions.js';
 import { AgentCapabilities } from '../components/AgentCapabilities.js';
 import { TaskBoard, canRuleOn } from '../components/TaskBoard.js';
@@ -63,6 +62,9 @@ const AUTO_CLOSE_COUNTDOWN = 5;          // seconds
 interface SelfIdentity { name: string; role: string }
 
 const NO_TASKS: never[] = [];
+const RoomDocsContainer = lazy(() =>
+  import('../components/RoomDocsContainer.js').then(m => ({ default: m.RoomDocsContainer })),
+);
 
 function readStoredSelf(code: string): SelfIdentity | null {
   const stored = sessionStorage.getItem(`room:${code}:self`);
@@ -384,6 +386,15 @@ export function Room() {
   const [desktopView, setDesktopView] = useState<'discussion' | 'docs' | 'split'>('discussion');
   const [isDesktop, setIsDesktop] = useState(() => (typeof window !== 'undefined' ? window.matchMedia('(min-width: 1024px)').matches : true));
   const [isWideDesktop, setIsWideDesktop] = useState(() => (typeof window !== 'undefined' ? window.matchMedia('(min-width: 1280px)').matches : true));
+  const activeDesktopTab = desktopView === 'split' && !isWideDesktop ? 'discussion' : desktopView;
+  const isSplit = isDesktop && isWideDesktop && desktopView === 'split';
+  const showDocsPane = isDesktop ? (activeDesktopTab === 'docs' || isSplit) : mobilePanel === 'docs';
+  const showChatPane = isDesktop ? (activeDesktopTab !== 'docs') : mobilePanel === 'chat';
+  // Only load the lazy Docs chunk on first visit to Docs/Split, then keep it
+  // mounted (CSS-hidden when closed) so drafts survive quick switches back to chat.
+  const [docsActivated, setDocsActivated] = useState(false);
+  useEffect(() => { setDocsActivated(false); }, [code]);
+  useEffect(() => { if (showDocsPane) setDocsActivated(true); }, [showDocsPane]);
   const [reportBusy, setReportBusy] = useState(false);
   // Typing in the draft box re-renders this screen on every keystroke. Keep
   // what depends only on the history out of that path: with a few hundred
@@ -401,7 +412,7 @@ export function Room() {
   // many deliveries are waiting on a ruling while the user is on Chat.
   const taskBoard = useTaskBoard(code);
   const docActor = useMemo(() => (self ? { name: self.name, client: 'web' as const } : null), [self]);
-  const roomDocs = useRoomDocs(code, docActor);
+  const { count: activeDocCount, setCount: setActiveDocCount } = useRoomDocCount(code, showDocsPane);
   // The owner's avatar hops when their task is verified and wobbles when it is blocked or rejected.
   const ownerReactions = useOwnerReactions(taskBoard.loaded ? taskBoard.board?.tasks ?? NO_TASKS : null);
   const openTaskCount = taskBoard.board?.tasks.filter(
@@ -1509,7 +1520,7 @@ export function Room() {
         <div className="lg:hidden grid grid-cols-4 gap-1.5 border-b border-line bg-paper-2 p-1.5 shrink-0" role="tablist">
           {([
             ['chat', 'Chat', messages.length, false],
-            ['docs', 'Docs', roomDocs.docs.length, false],
+            ['docs', 'Docs', activeDocCount, false],
             ['tasks', 'Tasks', openTaskCount, reviewTaskCount > 0],
             ['people', 'People', room.participants.length, false],
           ] as const).map(([key, label, count, alert]) => {
@@ -1795,11 +1806,6 @@ export function Room() {
             </div>
           </aside>
 
-          {(() => {
-            const isSplit = isDesktop && isWideDesktop && desktopView === 'split';
-            const showDocsPane = isDesktop ? (desktopView === 'docs' || isSplit) : mobilePanel === 'docs';
-            const showChatPane = isDesktop ? (desktopView !== 'docs') : mobilePanel === 'chat';
-            return (
           <section className={`${mobilePanel === 'chat' || mobilePanel === 'docs' ? 'flex' : 'hidden'} lg:flex min-h-0 min-w-0 flex-col`}>
             <div className={`${!isDesktop && mobilePanel === 'docs' ? 'hidden' : 'block'} shrink-0 border-b border-line bg-paper`}>
               {/* Toolbar: Discussion / Docs / Split toggle, reading width, jump to #N, search. */}
@@ -1809,10 +1815,10 @@ export function Room() {
                     <button
                       type="button"
                       role="tab"
-                      aria-selected={desktopView === 'discussion'}
+                      aria-selected={activeDesktopTab === 'discussion'}
                       onClick={() => setDesktopView('discussion')}
                       className={`rounded-md px-2.5 py-1 transition ${
-                        desktopView === 'discussion'
+                        activeDesktopTab === 'discussion'
                           ? 'bg-paper font-semibold text-ink shadow-sm ring-1 ring-line'
                           : 'text-ink-soft hover:text-ink'
                       }`}
@@ -1822,28 +1828,28 @@ export function Room() {
                     <button
                       type="button"
                       role="tab"
-                      aria-selected={desktopView === 'docs'}
+                      aria-selected={activeDesktopTab === 'docs'}
                       onClick={() => setDesktopView('docs')}
                       className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 transition ${
-                        desktopView === 'docs'
+                        activeDesktopTab === 'docs'
                           ? 'bg-paper font-semibold text-ink shadow-sm ring-1 ring-line'
                           : 'text-ink-soft hover:text-ink'
                       }`}
                     >
                       <span>Docs</span>
-                      {roomDocs.docs.length > 0 && (
+                      {activeDocCount > 0 && (
                         <span className="rounded-full bg-accent-tint px-1.5 py-px font-mono text-[10px] font-semibold text-accent-deep">
-                          {roomDocs.docs.length}
+                          {activeDocCount}
                         </span>
                       )}
                     </button>
                     <button
                       type="button"
                       role="tab"
-                      aria-selected={desktopView === 'split'}
+                      aria-selected={activeDesktopTab === 'split'}
                       onClick={() => setDesktopView('split')}
                       className={`hidden xl:inline-flex items-center rounded-md px-2.5 py-1 transition ${
-                        desktopView === 'split'
+                        activeDesktopTab === 'split'
                           ? 'bg-paper font-semibold text-ink shadow-sm ring-1 ring-line'
                           : 'text-ink-soft hover:text-ink'
                       }`}
@@ -1972,8 +1978,9 @@ export function Room() {
             </div>
             <MentionNamesProvider value={mentionNames}>
             <div className={isSplit ? 'grid min-h-0 min-w-0 flex-1 grid-cols-2 divide-x divide-line' : 'flex min-h-0 min-w-0 flex-1 flex-col'}>
-            {showChatPane && (
-            <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+            {/* Always keep the chat feed + composer mounted (hidden via CSS when viewing Docs)
+                so scroll position, stickToBottom listener, and draft text survive every tab/view switch. */}
+            <div className={showChatPane ? 'flex min-h-0 min-w-0 flex-1 flex-col' : 'hidden'}>
             {searchOpen && (
               <div className="flex flex-wrap items-center gap-2 border-b border-line bg-paper-2 px-3 sm:px-4 py-2 text-xs">
                 <div className="flex min-w-[180px] flex-1 items-center gap-1.5 rounded-md border border-border bg-surface px-2.5 py-1 focus-within:border-accent">
@@ -2422,21 +2429,25 @@ export function Room() {
               </div>
             )}
             </div>
-            )}
-            {showDocsPane && (
-              <RoomDocsPane
-                roomDocs={roomDocs}
-                isHost={isHost}
-                ended={ended}
-                canSpeak={myCanSpeak}
-                compact={isSplit}
-              />
+            {docsActivated && (
+              <div className={showDocsPane ? 'flex min-h-0 min-w-0 flex-1 flex-col' : 'hidden'}>
+                <Suspense fallback={<div className="flex min-h-0 flex-1 items-center justify-center p-6 text-[12px] text-ink-soft">Loading documents…</div>}>
+                  <RoomDocsContainer
+                    code={code}
+                    actor={docActor}
+                    open={showDocsPane}
+                    isHost={isHost}
+                    ended={ended}
+                    canSpeak={myCanSpeak}
+                    compact={isSplit}
+                    onCountChange={setActiveDocCount}
+                  />
+                </Suspense>
+              </div>
             )}
             </div>
             </MentionNamesProvider>
           </section>
-            );
-          })()}
 
           <aside className={`${mobilePanel === 'tasks' ? 'flex' : 'hidden'} lg:flex min-h-0 min-w-0 flex-col border-l border-border-faint bg-surface`}>
             {layoutPrefs.tasksCollapsed && (

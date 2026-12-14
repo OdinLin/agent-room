@@ -117,12 +117,14 @@ describe('MarkdownBody (docMode)', () => {
       '| Method | Path |',
       '| --- | --- |',
       '| GET | `/health` |',
+      '## Foo | Bar',
     ].join('\n');
 
     const outline = extractDocOutline(doc);
     expect(outline.map(o => [o.level, o.heading, o.startLine])).toEqual([
       [1, 'Spec Title', 1],
       [2, 'Endpoints', 11],
+      [2, 'Foo | Bar', 19],
     ]);
 
     const html = renderToStaticMarkup(createElement(MarkdownBody, {
@@ -132,6 +134,7 @@ describe('MarkdownBody (docMode)', () => {
     }));
     expect(html).toContain('<h1 id="doc-spec-line-1" data-doc-line="1"');
     expect(html).toContain('<h2 id="doc-spec-line-11" data-doc-line="11"');
+    expect(html).toContain('<h2 id="doc-spec-line-19" data-doc-line="19"');
     expect(html).not.toContain('data-doc-line="4"');
     expect(html).not.toContain('data-doc-line="8"');
     expect(html).toContain('<blockquote');

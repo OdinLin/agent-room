@@ -878,6 +878,7 @@ function parseBlocks(text: string, docMode = false): TextBlock[] {
       while (i + 1 < lines.length) {
         const next = lines[i + 1]!;
         if (!next.trim() || !next.includes('|')) break;
+        if (docMode && (parseDocHeading(next) || next.trimStart().startsWith('```') || next.trimStart().startsWith('~~~'))) break;
         rows.push(splitTableRow(next));
         i += 1;
       }

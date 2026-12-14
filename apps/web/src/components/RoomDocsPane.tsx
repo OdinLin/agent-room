@@ -85,20 +85,16 @@ export function RoomDocsPane({ roomDocs, isHost, ended, canSpeak, compact = fals
 
   const previewScrollRef = useRef<HTMLDivElement>(null);
 
-  // Exit edit/history drawers if user switches to a different doc.
+  // Reset outline highlight & revision drawer state ONLY when the selected doc changes
+  // (never when toggling edit mode, so keeping History open while editing works smoothly,
+  // and never auto-closing edit mode so background archive/delete cannot drop an active draft).
   useEffect(() => {
-    if (editing && editSlug && selectedSlug !== editSlug) {
-      setEditing(false);
-      setEditSlug(null);
-      setEditError(null);
-      setConflict(null);
-    }
     setActiveOutlineLine(null);
     setHistoryRevs([]);
     setDiffPayload(null);
     setFromRev(null);
     setToRev(null);
-  }, [selectedSlug, editing, editSlug]);
+  }, [selectedSlug]);
 
   // Keep outline collapsed by default when entering compact split mode.
   useEffect(() => {
@@ -113,6 +109,10 @@ export function RoomDocsPane({ roomDocs, isHost, ended, canSpeak, compact = fals
   const headingIdPrefix = activeDoc ? `doc-${activeDoc.slug}-line-` : 'doc-line-';
   const editable = canEditDoc(activeDoc, { ended, canSpeak });
   const canCreate = !ended && canSpeak;
+  const editedDocPresent = Boolean(editSlug && docs.some(d => d.slug === editSlug));
+  const editedDocRemoved = Boolean(editing && editSlug && !editedDocPresent);
+  const editedDocMatchesActive = Boolean(editing && editSlug && activeDoc && activeDoc.slug === editSlug);
+  const editorCanSave = Boolean(editing && !editedDocRemoved && editedDocMatchesActive && editable);
 
   // Load revision history whenever the drawer is open or the active doc updates.
   const activeSlugForHistory = activeDoc?.slug ?? null;
@@ -241,7 +241,13 @@ export function RoomDocsPane({ roomDocs, isHost, ended, canSpeak, compact = fals
       summary: check.summary,
     });
     if (!res.ok) {
-      setCreateError(res.error ?? 'Failed to create document.');
+      if (res.conflict) {
+        setCreateError(
+          `A document named "${res.conflict.slug}" already exists. Choose a different title or slug, or open it from the document list to edit.`,
+        );
+      } else {
+        setCreateError(res.error ?? 'Failed to create document.');
+      }
       return;
     }
     setCreating(false);
@@ -343,8 +349,12 @@ export function RoomDocsPane({ roomDocs, isHost, ended, canSpeak, compact = fals
           <select
             value={selectedSlug ?? ''}
             onChange={e => {
+              const nextSlug = e.target.value || null;
               setCreating(false);
-              selectDoc(e.target.value || null);
+              if (editing && editSlug && nextSlug !== editSlug) {
+                cancelEditing();
+              }
+              selectDoc(nextSlug);
             }}
             aria-label="Select document"
             className="h-8 min-w-[160px] max-w-[260px] flex-1 rounded-lg border border-line bg-paper px-2.5 text-[12px] font-semibold text-ink outline-none focus:border-accent focus:ring-2 focus:ring-accent-tint"
@@ -394,7 +404,15 @@ export function RoomDocsPane({ roomDocs, isHost, ended, canSpeak, compact = fals
 
       {/* Create New Document Form */}
       {creating ? (
-        <div className="min-h-0 flex-1 overflow-y-auto px-3 py-4 sm:px-5">
+        <div
+          className="min-h-0 flex-1 overflow-y-auto px-3 py-4 sm:px-5"
+          onKeyDown={e => {
+            if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
+              e.preventDefault();
+              if (!busy && newBytes <= MAX_DOC_BYTES) void submitCreate();
+            }
+          }}
+        >
           <form
             onSubmit={e => { e.preventDefault(); void submitCreate(); }}
             className="mx-auto flex max-w-[780px] flex-col gap-3"
@@ -489,7 +507,7 @@ export function RoomDocsPane({ roomDocs, isHost, ended, canSpeak, compact = fals
             </div>
           </form>
         </div>
-      ) : !activeDoc ? (
+      ) : !activeDoc && !editing ? (
         /* Empty or loading state */
         <div className="flex min-h-0 flex-1 items-center justify-center p-6">
           {docLoading && selectedSlug ? (
@@ -518,12 +536,13 @@ export function RoomDocsPane({ roomDocs, isHost, ended, canSpeak, compact = fals
           )}
         </div>
       ) : (
-        /* Active Document Workspace */
+        /* Active Document Workspace (or preserved editor if doc was archived/deleted mid-edit) */
         <>
           {/* Metadata & controls sub-header */}
+          {activeDoc && (!editing || editedDocMatchesActive) && (
           <div className="shrink-0 border-b border-line bg-paper-2/50 px-3 py-2.5 sm:px-4">
-            <div className="flex flex-wrap items-start justify-between gap-2">
-              <div className="min-w-0 flex-1">
+            <div className="flex flex-wrap items-start justify-between gap-x-3 gap-y-2">
+              <div className="min-w-[220px] flex-1">
                 <div className="flex flex-wrap items-center gap-1.5">
                   <h2 className="truncate text-[14px] font-semibold text-ink">{activeDoc.title}</h2>
                   <span className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${docStatusBadge(activeDoc.status).className}`}>
@@ -659,9 +678,10 @@ export function RoomDocsPane({ roomDocs, isHost, ended, canSpeak, compact = fals
               </div>
             </div>
           </div>
+          )}
 
           {/* Revision History & Unified Diff Drawer */}
-          {historyOpen && (
+          {historyOpen && activeDoc && (!editing || editedDocMatchesActive) && (
             <div className="shrink-0 border-b border-line bg-paper-2/70 px-3 py-3 sm:px-4">
               <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
                 <div className="text-[12px] font-semibold text-ink">
@@ -799,9 +819,47 @@ export function RoomDocsPane({ roomDocs, isHost, ended, canSpeak, compact = fals
 
           {/* Body: either Raw Markdown Editor OR Outline + Reused Bubble MarkdownBody Preview */}
           {editing ? (
-            <div className="flex min-h-0 flex-1 flex-col gap-2.5 overflow-y-auto px-3 py-3 sm:px-4">
+            <div
+              className="flex min-h-0 flex-1 flex-col gap-2.5 overflow-y-auto px-3 py-3 sm:px-4"
+              onKeyDown={e => {
+                if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
+                  e.preventDefault();
+                  if (editorCanSave && !busy && editBytes <= MAX_DOC_BYTES) {
+                    void submitSave();
+                  }
+                }
+              }}
+            >
+              {/* Preserved draft banner when the document is archived or deleted mid-edit */}
+              {editedDocRemoved && (
+                <div role="alert" className="rounded-xl border border-amber-300 bg-amber-50 p-3 text-[12px] text-amber-900">
+                  <div className="font-semibold">
+                    Document &ldquo;{editSlug}&rdquo; was archived or deleted while you were editing.
+                  </div>
+                  <p className="mt-1 text-[11px] text-amber-800">
+                    Your unsaved draft is preserved below so nothing is lost. Copy your draft before closing the editor.
+                  </p>
+                  <div className="mt-2 flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => { void copyText(editContent, 'Draft copied'); }}
+                      className="h-7 rounded-md border border-amber-300 bg-white px-2.5 text-[11px] font-semibold text-amber-900 hover:bg-amber-100"
+                    >
+                      Copy draft
+                    </button>
+                    <button
+                      type="button"
+                      onClick={cancelEditing}
+                      className="h-7 rounded-md bg-amber-900 px-2.5 text-[11px] font-semibold text-white hover:bg-amber-800"
+                    >
+                      Close editor
+                    </button>
+                  </div>
+                </div>
+              )}
+
               {/* Explicit expectedRev conflict banner — never clobbers the user's draft */}
-              {conflict && (
+              {conflict && !editedDocRemoved && activeDoc && (
                 <div role="alert" className="rounded-xl border border-rose-300 bg-rose-50 p-3 text-[12px] text-rose-900">
                   <div className="font-semibold">
                     Save conflict: your draft is based on rev {conflict.expectedRev ?? editBaseRev}, but rev {conflict.currentRev} was saved
@@ -820,7 +878,7 @@ export function RoomDocsPane({ roomDocs, isHost, ended, canSpeak, compact = fals
                     </button>
                     <button
                       type="button"
-                      disabled={busy || !editable}
+                      disabled={busy || !editorCanSave}
                       onClick={() => { void submitSave(conflict.currentRev); }}
                       className="h-7 rounded-md bg-rose-700 px-2.5 text-[11px] font-semibold text-white hover:bg-rose-800 disabled:opacity-50"
                     >
@@ -831,7 +889,7 @@ export function RoomDocsPane({ roomDocs, isHost, ended, canSpeak, compact = fals
               )}
 
               {/* Proactive remote update notice while user is typing */}
-              {remoteAhead && !conflict && (
+              {remoteAhead && !conflict && !editedDocRemoved && activeDoc && (
                 <div role="status" className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-[12px] text-amber-900">
                   <span>
                     Updated to <strong>rev {activeDoc.rev}</strong> by {activeDoc.updatedBy} while you were editing.
@@ -846,9 +904,18 @@ export function RoomDocsPane({ roomDocs, isHost, ended, canSpeak, compact = fals
                 </div>
               )}
 
-              {!editable && (
-                <div role="status" className="rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-[12px] text-amber-900">
-                  This document became read-only ({ended ? 'meeting ended' : activeDoc.status}). Copy any unsaved notes before closing the editor.
+              {!editedDocRemoved && !editorCanSave && activeDoc && (
+                <div role="status" className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-[12px] text-amber-900">
+                  <span>
+                    This document became read-only ({ended ? 'meeting ended' : activeDoc.status}). Your draft is preserved below — copy any unsaved notes before closing the editor.
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => { void copyText(editContent, 'Draft copied'); }}
+                    className="h-7 rounded-md border border-amber-300 bg-white px-2.5 text-[11px] font-semibold text-amber-900 hover:bg-amber-100"
+                  >
+                    Copy draft
+                  </button>
                 </div>
               )}
 
@@ -876,14 +943,6 @@ export function RoomDocsPane({ roomDocs, isHost, ended, canSpeak, compact = fals
               <textarea
                 value={editContent}
                 onChange={e => setEditContent(e.target.value)}
-                onKeyDown={e => {
-                  if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
-                    e.preventDefault();
-                    if (editable && !busy && editBytes <= MAX_DOC_BYTES) {
-                      void submitSave();
-                    }
-                  }
-                }}
                 aria-label="Markdown document content"
                 spellCheck={false}
                 className="min-h-[260px] flex-1 w-full resize-none rounded-xl border border-line bg-paper p-3 font-mono text-[12.5px] leading-relaxed text-ink outline-none focus:border-accent focus:ring-2 focus:ring-accent-tint"
@@ -904,11 +963,11 @@ export function RoomDocsPane({ roomDocs, isHost, ended, canSpeak, compact = fals
                   onClick={cancelEditing}
                   className="h-8 rounded-lg border border-line bg-paper px-3 text-[12px] font-semibold text-ink-muted hover:border-line-strong hover:text-ink"
                 >
-                  Cancel
+                  {editedDocRemoved ? 'Close editor' : 'Cancel'}
                 </button>
                 <button
                   type="button"
-                  disabled={busy || !editable || editBytes > MAX_DOC_BYTES}
+                  disabled={busy || !editorCanSave || editBytes > MAX_DOC_BYTES}
                   onClick={() => { void submitSave(); }}
                   className="h-8 rounded-lg bg-strong px-3.5 text-[12px] font-semibold text-white transition hover:bg-strong-2 disabled:cursor-not-allowed disabled:opacity-50"
                 >
@@ -916,7 +975,7 @@ export function RoomDocsPane({ roomDocs, isHost, ended, canSpeak, compact = fals
                 </button>
               </div>
             </div>
-          ) : (
+          ) : activeDoc ? (
             /* Preview View: Outline Sidebar + MarkdownBody */
             <div className="flex min-h-0 flex-1 flex-col md:flex-row">
               {outlineOpen && outline.length > 0 && (
@@ -962,7 +1021,7 @@ export function RoomDocsPane({ roomDocs, isHost, ended, canSpeak, compact = fals
                 </div>
               </div>
             </div>
-          )}
+          ) : null}
         </>
       )}
     </div>

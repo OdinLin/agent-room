@@ -8,6 +8,7 @@ import { RoomDocsPane } from './RoomDocsPane.js';
 function makeController(overrides: Partial<RoomDocsController> = {}): RoomDocsController {
   return {
     docs: [],
+    activeDocCount: 0,
     loaded: true,
     includeArchived: false,
     setIncludeArchived: vi.fn(),

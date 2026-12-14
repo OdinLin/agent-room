@@ -12,22 +12,26 @@ import {
 } from './docUi.js';
 
 describe('docUi helpers', () => {
-  it('parses unified diffs into typed meta/hunk/add/del/context rows', () => {
+  it('parses unified diffs into typed meta/hunk/add/del/context rows without misclassifying deleted -- lines', () => {
     const diff = [
       '--- api@rev-1',
       '+++ api@rev-2',
-      '@@ -1,3 +1,3 @@',
+      '@@ -1,4 +1,4 @@',
       ' # API',
       '-GET /health',
+      '--- flag removed',
+      '+++ counter added',
       '+GET /v1/health',
     ].join('\r\n');
 
     expect(parseUnifiedDiff(diff)).toEqual([
       { kind: 'meta', text: '--- api@rev-1' },
       { kind: 'meta', text: '+++ api@rev-2' },
-      { kind: 'hunk', text: '@@ -1,3 +1,3 @@' },
+      { kind: 'hunk', text: '@@ -1,4 +1,4 @@' },
       { kind: 'context', text: ' # API' },
       { kind: 'del', text: '-GET /health' },
+      { kind: 'del', text: '--- flag removed' },
+      { kind: 'add', text: '+++ counter added' },
       { kind: 'add', text: '+GET /v1/health' },
     ]);
     expect(parseUnifiedDiff('')).toEqual([]);

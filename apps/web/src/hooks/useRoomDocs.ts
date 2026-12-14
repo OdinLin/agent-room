@@ -64,7 +64,7 @@ async function postDocSystemAnnouncement(
       name: 'system',
       client: 'cc',
       initials: '📄',
-      color: '#2B5FD9',
+      color: '#6366F1',
       role: '',
       time: now,
       text,
@@ -75,12 +75,22 @@ async function postDocSystemAnnouncement(
 }
 
 /**
- * Polls the room's collaborative live document list (metadata only) and hydrates
- * the active document body on selection or revision change. Mirrors `useTaskBoard`'s
- * visibility throttling and epoch guarding so switching rooms never bleeds state.
+ * Tracks collaborative live documents in a room:
+ * - While the Docs pane is closed (`open: false`), polls only a single cheap
+ *   `SCARD room-docs-active:{code}` integer for the tab badge — never pulling
+ *   document lists or bodies.
+ * - While the Docs pane is open (`open: true`), polls metadata-only
+ *   `listRoomDocs` and hydrates the selected document body on selection or
+ *   revision/status change.
  */
-export function useRoomDocs(code: string, actor: DocActor | null) {
+export function useRoomDocs(
+  code: string,
+  actor: DocActor | null,
+  opts?: { open?: boolean },
+) {
+  const open = opts?.open ?? true;
   const [docs, setDocs] = useState<RoomDocSummary[]>([]);
+  const [activeDocCount, setActiveDocCount] = useState(0);
   const [loaded, setLoaded] = useState(false);
   const [includeArchived, setIncludeArchived] = useState(false);
   const [selectedSlug, setSelectedSlug] = useState<string | null>(null);
@@ -124,6 +134,7 @@ export function useRoomDocs(code: string, actor: DocActor | null) {
       const next = await listRoomDocs(clientRef.current, code, { includeArchived });
       if (epoch !== epochRef.current) return;
       setDocs(next);
+      setActiveDocCount(next.filter(d => d.status !== 'archived').length);
       const nextSlug = resolveSelectedDocSlug(next, selectedSlugRef.current);
       if (nextSlug !== selectedSlugRef.current) {
         setSelectedSlug(nextSlug);
@@ -157,6 +168,8 @@ export function useRoomDocs(code: string, actor: DocActor | null) {
     epochRef.current += 1;
     docEpochRef.current += 1;
     setDocs([]);
+    setActiveDocCount(0);
+    setIncludeArchived(false);
     setSelectedSlug(null);
     setActiveDoc(null);
     setLoaded(false);
@@ -164,6 +177,7 @@ export function useRoomDocs(code: string, actor: DocActor | null) {
   }, [code]);
 
   useEffect(() => {
+    if (!open) return;
     let timer: ReturnType<typeof setInterval> | null = null;
     const start = (slow: boolean) => {
       if (timer) return;
@@ -186,7 +200,7 @@ export function useRoomDocs(code: string, actor: DocActor | null) {
       document.removeEventListener('visibilitychange', onVis);
       stop();
     };
-  }, [reloadList]);
+  }, [open, reloadList]);
 
   const selectDoc = useCallback((slug: string | null) => {
     setSelectedSlug(slug);
@@ -364,6 +378,7 @@ export function useRoomDocs(code: string, actor: DocActor | null) {
 
   return {
     docs,
+    activeDocCount,
     loaded,
     includeArchived,
     setIncludeArchived,
