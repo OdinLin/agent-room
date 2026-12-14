@@ -5,6 +5,7 @@ export * from './turnState.js';
 export * from './tasks.js';
 export * from './taskPolicy.js';
 export * from './taskExecution.js';
+export * from './docs.js';
 export * from './messages.js';
 export * from './reports.js';
 export * from './retro.js';

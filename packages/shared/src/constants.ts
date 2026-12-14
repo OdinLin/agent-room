@@ -16,6 +16,20 @@ export const CHAT_SILENCE_END_MS = 30 * 60 * 1000;
 // Message cap
 export const MAX_MESSAGES_PER_ROOM = 500;
 
+// Collaborative live document limits (room_doc). Kept as shared constants so
+// self-hosters can adjust them in one place.
+export const MAX_DOCS_PER_ROOM = 20;
+export const MAX_DOC_BYTES = 128 * 1024;               // 128 KB UTF-8 per doc
+export const MAX_DOC_SERIALIZED_BYTES = MAX_DOC_BYTES + 32 * 1024; // hard cap on stored Redis JSON
+export const MAX_DOC_REVISIONS = 20;                   // retained revisions per doc
+export const MAX_DOC_INLINE_READ_BYTES = 16 * 1024;    // response cap for reads & diffs
+export const MAX_DOC_SLUG_LEN = 64;
+export const MAX_DOC_TITLE_LEN = 120;
+export const MAX_DOC_HEADING_LEN = 200;
+export const MAX_DOC_SUMMARY_LEN = 200;
+export const MAX_DOC_IDEMPOTENCY_KEY_LEN = 128;
+export const MAX_DOC_IDEMPOTENCY_KEYS = 100;
+
 // Polling cadence (ms)
 export const MESSAGE_POLL_MS = 3000;
 export const ROOM_POLL_MS = 5000;

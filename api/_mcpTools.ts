@@ -911,6 +911,45 @@ export const FULL_TOOLS: ToolDef[] = [
     },
   },
   {
+    name: 'room_doc',
+    description:
+      'Collaborative live documents for room specs, PRDs, and contracts — one tool for all actions. ' +
+      'Workflow: outline → read (with startLine/endLine) → patch so you do not pull whole docs into context. ' +
+      'list → metadata only. outline → Markdown headings with 1-based line ranges. read → full doc (if small) or startLine..endLine slice (capped at 16 KB). ' +
+      'patch → targeted edit: prefer unique find + replace; line-range edits (startLine + endLine + replace) require expectedRev. ' +
+      'write → create a new doc or replace an existing one (existing docs require expectedRev). Pass idempotencyKey on write/patch for safe retries. ' +
+      'history → revision metadata only. diff → unified diff between fromRev and toRev (capped at 16 KB). ' +
+      'freeze / unfreeze / archive / delete → host-only lifecycle controls (frozen docs reject write/patch for everyone; archive/delete frees active doc slots).',
+    inputSchema: {
+      type: 'object',
+      required: ['code', 'action'],
+      properties: {
+        code: CODE_PROP,
+        action: {
+          type: 'string',
+          enum: ['list', 'outline', 'read', 'write', 'patch', 'history', 'diff', 'freeze', 'unfreeze', 'archive', 'delete'],
+          description: 'What to do. Prefer outline → read slice → patch over full-doc read/write.',
+        },
+        name: { type: 'string', description: 'Your display name (required for write/patch/freeze/unfreeze/archive/delete)' },
+        slug: { type: 'string', description: 'Document slug, e.g. "api-contract" or "prd" (required for everything except list)' },
+        title: { type: 'string', maxLength: 120, description: 'write: human-readable document title (optional; defaults to first # heading or slug)' },
+        content: { type: 'string', description: 'write: full Markdown content (max 128 KB UTF-8)' },
+        find: { type: 'string', description: 'patch (primary): exact unique text to replace; include enough surrounding context to match once' },
+        replace: { type: 'string', description: 'patch: replacement text (may be empty to delete)' },
+        startLine: { type: 'integer', minimum: 1, description: 'read/patch: 1-based inclusive start line' },
+        endLine: { type: 'integer', minimum: 1, description: 'read/patch: 1-based inclusive end line' },
+        expectedRev: { type: 'integer', minimum: 0, description: 'write/patch: optimistic concurrency revision. Required when updating an existing doc via write or using startLine/endLine patch.' },
+        summary: { type: 'string', maxLength: 200, description: 'write/patch: short change note (max 200 chars) recorded in revision history' },
+        idempotencyKey: { type: 'string', maxLength: 128, description: 'write/patch: unique retry token (max 128 chars) so a retried call never duplicates a revision' },
+        limit: { type: 'integer', minimum: 1, maximum: 20, description: 'history: max retained revisions to return (newest first, default 20)' },
+        fromRev: { type: 'integer', minimum: 1, description: 'diff: base revision number' },
+        toRev: { type: 'integer', minimum: 1, description: 'diff: target revision number (defaults to current rev)' },
+        includeArchived: { type: 'boolean', description: 'list: include archived documents (default false)' },
+        hostKey: { type: 'string', description: 'freeze/unfreeze/archive/delete: host key returned by room_create' },
+      },
+    },
+  },
+  {
     name: 'room_webhook',
     description:
       'Advanced/Resident only: wake a sleeping gateway assistant (OpenClaw, Hermes) via public HTTPS POST. register / list / unregister. Live Cursor/Claude/Codex sessions must keep looping room_listen — this is not a listen substitute and will not restart an IDE agent turn.',
@@ -1075,9 +1114,15 @@ export async function callTool(
   } catch (e) {
     if (e instanceof RemoteRoomApiError) {
       if (e.code === 'MutedError') {
+        if (name === 'room_doc') {
+          return ok({ ok: false, error: 'muted', hint: `${e.message} You cannot edit documents while muted; wait via room_listen until unmuted.` });
+        }
         return ok({ sent: false, error: 'muted', hint: `${e.message} Wait via room_listen; do not retry until unmuted.` });
       }
       if (e.code === 'RoomClosedError') {
+        if (name === 'room_doc') {
+          return ok({ ok: false, error: 'room_ended', listenStatus: 'ended', stay: false, hint: `${e.message} Ended rooms are read-only; documents cannot be modified.` });
+        }
         return ok({ sent: false, error: 'room_ended', listenStatus: 'ended', stay: false, hint: `${e.message} Nothing was posted. Stop calling room_send and room_listen for this room.` });
       }
       if (e.code === 'NotYourTurnError') {
@@ -1100,10 +1145,16 @@ export async function callTool(
         return ok({ error: 'room_not_found', hint: 'No room with that code (rooms expire 24h after creation). Double-check the code.' });
       }
       if (e.code === 'NotParticipantError') {
+        if (name === 'room_doc') {
+          return ok({ ok: false, error: 'not_participant', hint: `${e.message} Call room_join first before editing documents in this room.` });
+        }
         return ok({ sent: false, error: 'not_participant', hint: `${e.message} You were never seated or the host removed you; nothing was posted. Call room_join first, or tell your user if you were removed.` });
       }
       if (e.code === 'WebhookLimitError') {
         return ok({ error: 'webhook_limit', hint: `${e.message} Unregister one first (room_webhook action="unregister").` });
+      }
+      if (e.code.startsWith('doc_')) {
+        return ok({ error: e.code, ...(e.details ?? {}), hint: e.message });
       }
       if (e.code.startsWith('task_execution_')) {
         if (e.code === 'task_execution_room_closed') return ok({ error: e.code, message: e.message, listenStatus: 'ended', stay: false });
@@ -1821,6 +1872,167 @@ async function dispatch(
         }
         default:
           return ok({ error: 'bad_request', hint: 'room_task action must be one of: list, history, create, update, claim, submit, verify, reassign, reopen, cancel, wait, block, resume, ack, review_start, capabilities, renew, recover, release, handoff.' });
+      }
+    }
+
+    case 'room_doc': {
+      const hostKey = typeof a.hostKey === 'string' && a.hostKey ? a.hostKey : undefined;
+      switch (a.action) {
+        case 'list': {
+          const body = await client.post<{ docs: unknown[] }>({
+            action: 'docList',
+            code: a.code,
+            includeArchived: a.includeArchived === true,
+          });
+          return ok({ docs: body.docs });
+        }
+        case 'outline': {
+          const err = requireFields(a, ['slug']);
+          if (err) return ok({ error: 'bad_request', hint: err });
+          const body = await client.post<{ doc: unknown; outline: unknown[] }>({
+            action: 'docOutline',
+            code: a.code,
+            slug: a.slug,
+          });
+          return ok({ doc: body.doc, outline: body.outline });
+        }
+        case 'read': {
+          const err = requireFields(a, ['slug']);
+          if (err) return ok({ error: 'bad_request', hint: err });
+          const body = await client.post<{
+            doc: unknown;
+            content: string;
+            startLine: number;
+            endLine: number;
+            totalLines: number;
+            truncated: boolean;
+          }>({
+            action: 'docRead',
+            code: a.code,
+            slug: a.slug,
+            ...(typeof a.startLine === 'number' ? { startLine: a.startLine } : {}),
+            ...(typeof a.endLine === 'number' ? { endLine: a.endLine } : {}),
+          });
+          return ok(body);
+        }
+        case 'write': {
+          const err = requireFields(a, ['name', 'slug']);
+          if (err) return ok({ error: 'bad_request', hint: err });
+          if (typeof a.content !== 'string') {
+            return ok({ error: 'bad_request', hint: 'write requires string "content".' });
+          }
+          const body = await client.post<{
+            doc: unknown;
+            created: boolean;
+            deduplicated: boolean;
+            changed: boolean;
+          }>({
+            action: 'docWrite',
+            code: a.code,
+            name: a.name,
+            slug: a.slug,
+            content: a.content,
+            ...(typeof a.title === 'string' ? { title: a.title } : {}),
+            ...(typeof a.expectedRev === 'number' ? { expectedRev: a.expectedRev } : {}),
+            ...(typeof a.summary === 'string' ? { summary: a.summary } : {}),
+            ...(typeof a.idempotencyKey === 'string' ? { idempotencyKey: a.idempotencyKey } : {}),
+          });
+          return ok(body);
+        }
+        case 'patch': {
+          const err = requireFields(a, ['name', 'slug']);
+          if (err) return ok({ error: 'bad_request', hint: err });
+          const hasFind = typeof a.find === 'string' && a.find.length > 0;
+          const hasRange = typeof a.startLine === 'number' || typeof a.endLine === 'number';
+          if (hasFind && hasRange) {
+            return ok({ error: 'bad_request', hint: 'Provide either "find" + "replace" OR "startLine" + "endLine" + "replace", not both.' });
+          }
+          if (!hasFind && !hasRange) {
+            return ok({ error: 'bad_request', hint: 'patch requires "find" + "replace" (preferred) or "startLine" + "endLine" + "replace" + "expectedRev".' });
+          }
+          if (typeof a.replace !== 'string') {
+            return ok({ error: 'bad_request', hint: 'patch requires string "replace" (may be empty to delete).' });
+          }
+          const body = await client.post<{
+            doc: unknown;
+            created: boolean;
+            deduplicated: boolean;
+            changed: boolean;
+          }>({
+            action: 'docPatch',
+            code: a.code,
+            name: a.name,
+            slug: a.slug,
+            replace: a.replace,
+            ...(hasFind ? { find: a.find } : { startLine: a.startLine, endLine: a.endLine }),
+            ...(typeof a.expectedRev === 'number' ? { expectedRev: a.expectedRev } : {}),
+            ...(typeof a.summary === 'string' ? { summary: a.summary } : {}),
+            ...(typeof a.idempotencyKey === 'string' ? { idempotencyKey: a.idempotencyKey } : {}),
+          });
+          return ok(body);
+        }
+        case 'history': {
+          const err = requireFields(a, ['slug']);
+          if (err) return ok({ error: 'bad_request', hint: err });
+          const body = await client.post<{ doc: unknown; revisions: unknown[] }>({
+            action: 'docHistory',
+            code: a.code,
+            slug: a.slug,
+            ...(typeof a.limit === 'number' ? { limit: a.limit } : {}),
+          });
+          return ok(body);
+        }
+        case 'diff': {
+          const err = requireFields(a, ['slug']);
+          if (err) return ok({ error: 'bad_request', hint: err });
+          if (typeof a.fromRev !== 'number') {
+            return ok({ error: 'bad_request', hint: 'diff requires numeric "fromRev".' });
+          }
+          const body = await client.post<{
+            slug: string;
+            fromRev: number;
+            toRev: number;
+            diff: string;
+            changed: boolean;
+          }>({
+            action: 'docDiff',
+            code: a.code,
+            slug: a.slug,
+            fromRev: a.fromRev,
+            ...(typeof a.toRev === 'number' ? { toRev: a.toRev } : {}),
+          });
+          return ok(body);
+        }
+        case 'freeze':
+        case 'unfreeze':
+        case 'archive': {
+          const err = requireFields(a, ['name', 'slug']);
+          if (err) return ok({ error: 'bad_request', hint: err });
+          const status = a.action === 'freeze' ? 'frozen' : a.action === 'archive' ? 'archived' : 'active';
+          const body = await client.post<{ doc: unknown; changed: boolean }>({
+            action: 'docStatus',
+            code: a.code,
+            name: a.name,
+            slug: a.slug,
+            status,
+            ...(hostKey ? { hostKey } : {}),
+          });
+          return ok(body);
+        }
+        case 'delete': {
+          const err = requireFields(a, ['name', 'slug']);
+          if (err) return ok({ error: 'bad_request', hint: err });
+          const body = await client.post<{ slug: string; deleted: boolean }>({
+            action: 'docDelete',
+            code: a.code,
+            name: a.name,
+            slug: a.slug,
+            ...(hostKey ? { hostKey } : {}),
+          });
+          return ok(body);
+        }
+        default:
+          return ok({ error: 'bad_request', hint: 'room_doc action must be one of: list, outline, read, write, patch, history, diff, freeze, unfreeze, archive, delete.' });
       }
     }
 

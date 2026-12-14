@@ -136,8 +136,13 @@ export async function dispatchRoomWebhooks(
   }
   // A task notification is for one participant: only that participant's
   // webhooks are woken by it, not every resident in the room.
+  // Doc announcements are posted as `system` but carry `docActor` so we do not
+  // wake the editor's own webhook for its own edit.
   const taskTarget = message.metadata?.taskEventId ? message.metadata.targetAgentName?.trim().toLowerCase() : undefined;
-  const targets = hooks.filter(h => h.registeredBy !== message.name
+  const docActor = message.metadata?.docActor?.trim().toLowerCase();
+  const targets = hooks.filter(h =>
+    h.registeredBy !== message.name
+    && (!docActor || h.registeredBy.trim().toLowerCase() !== docActor)
     && (!taskTarget || h.registeredBy.trim().toLowerCase() === taskTarget));
   if (targets.length === 0) return;
 

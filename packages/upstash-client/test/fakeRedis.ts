@@ -89,6 +89,61 @@ function taskNotification(store: Map<string, Value>, cmd: unknown[]): number {
   return 1;
 }
 
+function docCas(store: Map<string, Value>, cmd: unknown[]): number {
+  const [roomKey, indexKey, docKey, revsKey, activeKey] =
+    cmd.slice(3, 8).map(String) as [string, string, string, string, string];
+  const [mode, expectedRaw, nextRaw, revEntryRaw, slug, maxActiveStr, maxRevsStr, _expireAt, maxTotalStr] =
+    cmd.slice(8).map(String);
+  const roomRaw = str(store, roomKey);
+  if (!roomRaw) return -2;
+  const room = JSON.parse(roomRaw) as { status: string };
+  if (room.status !== 'active') return -3;
+  const cur = str(store, docKey);
+  if (mode === 'create') {
+    if (cur !== null) return 0;
+    const activeSet = store.get(activeKey) instanceof Set ? store.get(activeKey) as Set<string> : new Set<string>();
+    if (!activeSet.has(slug!) && activeSet.size >= Number(maxActiveStr)) return -4;
+    const idxSet = store.get(indexKey) instanceof Set ? store.get(indexKey) as Set<string> : new Set<string>();
+    if (!idxSet.has(slug!) && idxSet.size >= Number(maxTotalStr)) return -4;
+    idxSet.add(slug!);
+    activeSet.add(slug!);
+    store.set(indexKey, idxSet);
+    store.set(activeKey, activeSet);
+  } else {
+    if (cur !== expectedRaw) return 0;
+    if (mode === 'archive') {
+      const activeSet = store.get(activeKey);
+      if (activeSet instanceof Set) activeSet.delete(slug!);
+    }
+  }
+  store.set(docKey, nextRaw!);
+  if (revEntryRaw) {
+    const revs = list(store, revsKey);
+    revs.push(revEntryRaw);
+    const keep = Number(maxRevsStr);
+    if (revs.length > keep) revs.splice(0, revs.length - keep);
+  }
+  return 1;
+}
+
+function docDelete(store: Map<string, Value>, cmd: unknown[]): number {
+  const [roomKey, indexKey, docKey, revsKey, activeKey] =
+    cmd.slice(3, 8).map(String) as [string, string, string, string, string];
+  const slug = String(cmd[8]);
+  const roomRaw = str(store, roomKey);
+  if (!roomRaw) return -2;
+  const room = JSON.parse(roomRaw) as { status: string };
+  if (room.status !== 'active') return -3;
+  if (str(store, docKey) === null) return -5;
+  const idxSet = store.get(indexKey);
+  if (idxSet instanceof Set) idxSet.delete(slug);
+  const activeSet = store.get(activeKey);
+  if (activeSet instanceof Set) activeSet.delete(slug);
+  store.delete(docKey);
+  store.delete(revsKey);
+  return 1;
+}
+
 function run(fake: FakeRedis, cmd: unknown[]): unknown {
   const { store } = fake;
   const op = String(cmd[0]).toUpperCase();
@@ -129,6 +184,8 @@ function run(fake: FakeRedis, cmd: unknown[]): unknown {
       const script = String(cmd[1]);
       if (script.startsWith('-- task-board-guarded-cas')) return guardedCas(store, cmd);
       if (script.startsWith('-- task-notification')) return taskNotification(store, cmd);
+      if (script.startsWith('-- room-doc-cas')) return docCas(store, cmd);
+      if (script.startsWith('-- room-doc-delete')) return docDelete(store, cmd);
       // The plain board CAS: EVAL <src> 1 <key> <'absent'|'present'> <expected> <next> <ttl>
       const evalKey = String(cmd[3]);
       const mode = String(cmd[4]);

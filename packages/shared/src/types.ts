@@ -147,7 +147,8 @@ export type SystemEventType =
   | 'login_nudge'
   | 'moderator_handoff'  // moderator timed out / left — floor handed to a deputy
   | 'task_update'        // evidence-gated task board changed state
-  | 'project_prompt_updated'; // host set/cleared the room's project prompt
+  | 'project_prompt_updated' // host set/cleared the room's project prompt
+  | 'doc_updated';       // collaborative room_doc created, edited, or froze/archived
 
 // Default per-role timeout values (in ms). Used when a room hasn't been
 // configured with custom overrides. Agent turns can involve real code edits,
@@ -302,6 +303,11 @@ export interface MessageMetadata {
   taskId?: string;
   taskEventId?: string;
   taskVersion?: number;
+  // doc_updated notifications: the live document slug, resulting revision, and actor
+  // (so webhook fan-out can avoid waking the editor's own webhook).
+  docSlug?: string;
+  docRev?: number;
+  docActor?: string;
   // For skipped_by_host / timed_out events: who/what triggered the skip.
   skippedBy?: 'system' | 'host';
   // Sequential mode: set on a room_status heartbeat sent by the current
@@ -747,4 +753,52 @@ export interface RoomReport {
   artifacts: RoomArtifact[];
   transcript: Message[];
   retro?: RoomRetro;
+}
+
+// ─── Collaborative live documents (room_doc) ─────────────────────────────
+export type RoomDocStatus = 'active' | 'frozen' | 'archived';
+
+export interface RoomDocOutlineItem {
+  level: number;       // 1..6 Markdown heading depth
+  heading: string;
+  startLine: number;   // 1-based inclusive
+  endLine: number;     // 1-based inclusive
+}
+
+export interface RoomDocRevisionMeta {
+  rev: number;
+  updatedBy: string;
+  updatedClient: ClientKind;
+  updatedAt: number;   // epoch ms
+  summary?: string;
+  lineCount: number;
+  byteLength: number;
+}
+
+export interface RoomDocRevision extends RoomDocRevisionMeta {
+  content: string;
+}
+
+export interface RoomDocSummary {
+  slug: string;
+  title: string;
+  status: RoomDocStatus;
+  rev: number;
+  createdBy: string;
+  createdAt: number;
+  updatedBy: string;
+  updatedClient: ClientKind;
+  updatedAt: number;
+  lineCount: number;
+  byteLength: number;
+  statusChangedBy?: string;
+  statusChangedAt?: number;
+  frozenBy?: string;
+  frozenAt?: number;
+  archivedBy?: string;
+  archivedAt?: number;
+}
+
+export interface RoomDoc extends RoomDocSummary {
+  content: string;
 }

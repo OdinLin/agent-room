@@ -31,6 +31,7 @@ import {
   joinRoom as storeJoinRoom,
   listMessages as storeListMessages,
   appendMessage as storeAppendMessage,
+  appendSystemMessage as storeAppendSystemMessage,
   reactivateRoom as storeReactivateRoom,
   removeParticipant as storeRemoveParticipant,
   setListenUntil as storeSetListenUntil,
@@ -77,6 +78,24 @@ import {
   canAgentSpeakNow,
   myRoleInTurn,
   sweepTimeouts,
+  listRoomDocs,
+  getRoomDocOutline,
+  readRoomDocSlice,
+  writeRoomDoc,
+  patchRoomDoc,
+  listRoomDocHistory,
+  diffRoomDocRevisions,
+  setRoomDocStatus,
+  deleteRoomDoc,
+  DocNotFoundError,
+  DocConflictError,
+  DocIdempotencyConflictError,
+  DocFrozenError,
+  DocArchivedError,
+  DocLimitError,
+  DocPatchError,
+  DocReadTooLargeError,
+  DocRevisionNotFoundError,
 } from '@agent-room/upstash-client';
 import type { UpstashClient } from '@agent-room/upstash-client';
 import { dispatchRoomWebhooks, validateWebhookUrl } from './_webhookDispatch.js';
@@ -84,7 +103,12 @@ import { dispatchRoomWebhooks, validateWebhookUrl } from './_webhookDispatch.js'
 /** Same shape the hosted deployment's client throws, so the tool layer's
  *  error handling is identical on both. */
 export class RemoteRoomApiError extends Error {
-  constructor(message: string, readonly status: number, readonly code: string) {
+  constructor(
+    message: string,
+    readonly status: number,
+    readonly code: string,
+    readonly details?: Record<string, unknown>,
+  ) {
     super(message);
     this.name = 'RemoteRoomApiError';
   }
@@ -209,6 +233,36 @@ async function afterTaskWrite<T>(store: UpstashClient, code: string, result: T):
   return result;
 }
 
+/** Announce a live-doc mutation to the room so listening agents notice without polling. */
+async function announceDocUpdate(
+  store: UpstashClient,
+  code: string,
+  text: string,
+  slug: string,
+  rev: number,
+  actorName: string,
+): Promise<void> {
+  try {
+    const now = Date.now();
+    const message: Message = {
+      id: now,
+      type: 'sys',
+      name: 'system',
+      client: 'cc',
+      initials: '📄',
+      color: '#6366F1',
+      role: '',
+      time: now,
+      text,
+      metadata: { eventType: 'doc_updated', docSlug: slug, docRev: rev, docActor: actorName },
+    };
+    await storeAppendSystemMessage(store, code, message);
+    const room = await storeGetRoom(store, code);
+    const cursor = await absoluteCursor(store, code).catch(() => null);
+    await dispatchRoomWebhooks(store, room, message, cursor);
+  } catch { /* best-effort announcement; the doc write already committed */ }
+}
+
 /** The `{ action }` envelope, mapped onto upstash-client. */
 async function dispatchAction(store: UpstashClient, p: Record<string, unknown>): Promise<unknown> {
   const code = str(p.code);
@@ -316,6 +370,100 @@ async function dispatchAction(store: UpstashClient, p: Record<string, unknown>):
         return { capabilities: me?.capabilities, ...(board ? { board } : {}) };
       }
 
+      // ── live documents (room_doc) ───────────────────────────────────────
+      case 'docList':
+        return { docs: await listRoomDocs(store, code, { includeArchived: p.includeArchived === true }) };
+      case 'docOutline':
+        return await getRoomDocOutline(store, code, str(p.slug));
+      case 'docRead':
+        return await readRoomDocSlice(store, code, str(p.slug), {
+          ...(typeof p.startLine === 'number' ? { startLine: p.startLine } : {}),
+          ...(typeof p.endLine === 'number' ? { endLine: p.endLine } : {}),
+        });
+      case 'docWrite': {
+        const actor = agent(p.name);
+        const result = await writeRoomDoc(store, code, {
+          slug: str(p.slug),
+          ...(typeof p.title === 'string' ? { title: p.title } : {}),
+          content: str(p.content),
+          actor,
+          ...(typeof p.expectedRev === 'number' ? { expectedRev: p.expectedRev } : {}),
+          ...(typeof p.summary === 'string' ? { summary: p.summary } : {}),
+          ...(typeof p.idempotencyKey === 'string' ? { idempotencyKey: p.idempotencyKey } : {}),
+        });
+        if (!result.deduplicated && result.changed) {
+          const verb = result.created
+            ? `${actor.name} created "${result.doc.slug}" (rev ${result.doc.rev})`
+            : `${actor.name} updated "${result.doc.slug}" to rev ${result.doc.rev}`;
+          await announceDocUpdate(store, code, verb, result.doc.slug, result.doc.rev, actor.name);
+        }
+        return result;
+      }
+      case 'docPatch': {
+        const actor = agent(p.name);
+        const patch = typeof p.find === 'string' && p.find.length > 0
+          ? { kind: 'search_replace' as const, find: p.find, replace: str(p.replace) }
+          : {
+              kind: 'line_range' as const,
+              startLine: Number(p.startLine),
+              endLine: Number(p.endLine),
+              replace: str(p.replace),
+            };
+        const result = await patchRoomDoc(store, code, {
+          slug: str(p.slug),
+          patch,
+          actor,
+          ...(typeof p.expectedRev === 'number' ? { expectedRev: p.expectedRev } : {}),
+          ...(typeof p.summary === 'string' ? { summary: p.summary } : {}),
+          ...(typeof p.idempotencyKey === 'string' ? { idempotencyKey: p.idempotencyKey } : {}),
+        });
+        if (!result.deduplicated && result.changed) {
+          await announceDocUpdate(
+            store,
+            code,
+            `${actor.name} updated "${result.doc.slug}" to rev ${result.doc.rev}`,
+            result.doc.slug,
+            result.doc.rev,
+            actor.name,
+          );
+        }
+        return result;
+      }
+      case 'docHistory':
+        return await listRoomDocHistory(store, code, str(p.slug), {
+          ...(typeof p.limit === 'number' ? { limit: p.limit } : {}),
+        });
+      case 'docDiff':
+        return await diffRoomDocRevisions(
+          store,
+          code,
+          str(p.slug),
+          Number(p.fromRev),
+          typeof p.toRev === 'number' ? p.toRev : undefined,
+        );
+      case 'docStatus': {
+        const actor = agent(p.name);
+        const target = p.status === 'frozen' || p.status === 'archived' ? p.status : 'active';
+        const hostVerified = await isProvenHost(store, code, p.hostKey);
+        const result = await setRoomDocStatus(store, code, str(p.slug), target, actor, { hostVerified });
+        if (result.changed) {
+          const text = target === 'frozen'
+            ? `${actor.name} froze "${result.doc.slug}" at rev ${result.doc.rev}`
+            : target === 'archived'
+              ? `${actor.name} archived "${result.doc.slug}"`
+              : `${actor.name} unfroze "${result.doc.slug}" (rev ${result.doc.rev})`;
+          await announceDocUpdate(store, code, text, result.doc.slug, result.doc.rev, actor.name);
+        }
+        return result;
+      }
+      case 'docDelete': {
+        const actor = agent(p.name);
+        const hostVerified = await isProvenHost(store, code, p.hostKey);
+        const result = await deleteRoomDoc(store, code, str(p.slug), actor, { hostVerified });
+        await announceDocUpdate(store, code, `${actor.name} deleted "${result.slug}"`, result.slug, 0, actor.name);
+        return result;
+      }
+
       // ── resident webhooks ───────────────────────────────────────────────
       case 'webhookSet': {
         // upstash-client's registerRoomWebhook accepts any string. That is
@@ -387,6 +535,56 @@ async function dispatchAction(store: UpstashClient, p: Record<string, unknown>):
     if (e instanceof SeatProofError) throw new RemoteRoomApiError(e.message, 403, 'task_execution_identity_required');
     if (e instanceof WebhookLimitError) throw new RemoteRoomApiError(e.message, 409, 'WebhookLimitError');
     if (e instanceof NotParticipantError) throw new RemoteRoomApiError(e.message, 403, 'NotParticipantError');
+    if (e instanceof DocNotFoundError) {
+      throw new RemoteRoomApiError(e.message, 404, 'doc_not_found', { slug: e.slug });
+    }
+    if (e instanceof DocConflictError) {
+      throw new RemoteRoomApiError(e.message, 409, 'doc_conflict', {
+        slug: e.slug,
+        ...(e.expectedRev !== undefined ? { expectedRev: e.expectedRev } : {}),
+        currentRev: e.currentRev,
+        ...(e.updatedBy !== undefined ? { updatedBy: e.updatedBy } : {}),
+      });
+    }
+    if (e instanceof DocIdempotencyConflictError) {
+      throw new RemoteRoomApiError(e.message, 409, 'doc_idempotency_mismatch', {
+        slug: e.slug,
+        idempotencyKey: e.idempotencyKey,
+      });
+    }
+    if (e instanceof DocFrozenError) {
+      throw new RemoteRoomApiError(e.message, 409, 'doc_frozen', {
+        slug: e.slug,
+        ...(e.frozenBy !== undefined ? { frozenBy: e.frozenBy } : {}),
+      });
+    }
+    if (e instanceof DocArchivedError) {
+      throw new RemoteRoomApiError(e.message, 409, 'doc_archived', { slug: e.slug });
+    }
+    if (e instanceof DocLimitError) {
+      throw new RemoteRoomApiError(e.message, 409, 'doc_limit', { limitCode: e.limitCode });
+    }
+    if (e instanceof DocPatchError) {
+      throw new RemoteRoomApiError(e.message, 400, `doc_${e.patchCode}`, {
+        ...(e.matches !== undefined ? { matches: e.matches } : {}),
+      });
+    }
+    if (e instanceof DocReadTooLargeError) {
+      throw new RemoteRoomApiError(e.message, 413, 'doc_read_too_large', {
+        slug: e.slug,
+        byteLength: e.byteLength,
+        lineCount: e.lineCount,
+        maxBytes: e.maxBytes,
+      });
+    }
+    if (e instanceof DocRevisionNotFoundError) {
+      throw new RemoteRoomApiError(e.message, 404, 'doc_revision_not_found', {
+        slug: e.slug,
+        requestedRev: e.requestedRev,
+        oldestRetainedRev: e.oldestRetainedRev,
+        currentRev: e.currentRev,
+      });
+    }
     return translate(e);
   }
 }

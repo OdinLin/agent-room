@@ -16,7 +16,7 @@ const desc = (name: string): string => {
 const surface = () => TOOLS.map(t => t.name);
 
 describe('OSS self-hosted MCP tools stay available', () => {
-  const OSS_ESSENTIALS = ['room_create', 'room_join', 'room_send', 'room_listen', 'room_end', 'room_task', 'room_admin'];
+  const OSS_ESSENTIALS = ['room_create', 'room_join', 'room_send', 'room_listen', 'room_end', 'room_task', 'room_doc', 'room_admin'];
 
   it('essential self-hosted tools are available on the full surface', () => {
     for (const name of OSS_ESSENTIALS) expect(surface()).toContain(name);
