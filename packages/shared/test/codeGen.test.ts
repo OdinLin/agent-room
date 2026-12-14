@@ -1,4 +1,4 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import { generateCode, isValidCode, parseRoomCode, CODE_CHARS } from '../src/index.js';
 
 describe('generateCode', () => {
@@ -26,6 +26,42 @@ describe('generateCode', () => {
   it('generates different codes on successive calls (probabilistic)', () => {
     const codes = new Set(Array.from({ length: 50 }, () => generateCode()));
     expect(codes.size).toBeGreaterThan(40);
+  });
+
+  it('draws entropy from crypto.getRandomValues rather than Math.random', () => {
+    const cryptoSpy = vi.spyOn(globalThis.crypto, 'getRandomValues');
+    const mathSpy = vi.spyOn(Math, 'random');
+    try {
+      const code = generateCode();
+      expect(isValidCode(code)).toBe(true);
+      expect(cryptoSpy).toHaveBeenCalled();
+      expect(mathSpy).not.toHaveBeenCalled();
+    } finally {
+      cryptoSpy.mockRestore();
+      mathSpy.mockRestore();
+    }
+  });
+
+  it('uses unbiased rejection sampling to skip out-of-range bytes', () => {
+    const maxUnbiased = Math.floor(256 / CODE_CHARS.length) * CODE_CHARS.length;
+    const cryptoSpy = vi.spyOn(globalThis.crypto, 'getRandomValues').mockImplementation((arr) => {
+      const bytes = arr as Uint8Array;
+      // Fill leading slots with biased tail bytes (>= maxUnbiased), then deterministic 0..8
+      bytes.fill(255);
+      for (let i = 0; i < 4 && i < bytes.length; i++) bytes[i] = maxUnbiased + (i % (256 - maxUnbiased));
+      for (let i = 0; i < 9 && i + 4 < bytes.length; i++) bytes[i + 4] = i;
+      return arr;
+    });
+    try {
+      const expected = [
+        CODE_CHARS.slice(0, 3),
+        CODE_CHARS.slice(3, 6),
+        CODE_CHARS.slice(6, 9),
+      ].join('-');
+      expect(generateCode()).toBe(expected);
+    } finally {
+      cryptoSpy.mockRestore();
+    }
   });
 });
 
