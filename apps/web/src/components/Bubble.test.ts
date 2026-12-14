@@ -77,6 +77,22 @@ describe('Bubble', () => {
     const clearedHtml = renderToStaticMarkup(createElement(Bubble, { message: rich, self: false, highlightQuery: '' }));
     expect(clearedHtml).not.toContain('data-search-hit');
   });
+
+  it('renders #seq anchor, touch-accessible permalink actions, and jump highlight when provided', () => {
+    const html = renderToStaticMarkup(createElement(Bubble, {
+      message,
+      self: false,
+      seq: 512,
+      roomCode: 'ABC-DEF-GHJ',
+      highlighted: true,
+    }));
+    expect(html).toContain('id="msg-seq-512"');
+    expect(html).toContain('data-msg-seq="512"');
+    expect(html).toContain('#512');
+    expect(html).toContain('Copy link');
+    expect(html).toContain('bubble-actions');
+    expect(html).toContain('msg-jump-highlight');
+  });
 });
 
 describe('ambiguousParticipantNames', () => {

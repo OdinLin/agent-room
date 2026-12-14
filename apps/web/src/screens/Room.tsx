@@ -1,5 +1,5 @@
 import { useRef, useState, useEffect, useCallback, useMemo, useDeferredValue, type ClipboardEvent, type DragEvent } from 'react';
-import { useParams, useNavigate } from 'react-router-dom';
+import { useParams, useNavigate, useLocation } from 'react-router-dom';
 import { useRoom } from '../hooks/useRoom.js';
 import { useTaskBoard } from '../hooks/useTaskBoard.js';
 import { Bubble, MentionNamesProvider, ambiguousParticipantNames, countBubbleMatches } from '../components/Bubble.js';
@@ -20,6 +20,15 @@ import { PRESENCE_STALE_MS, PRESENCE_DISCONNECTED_MS, extractArtifacts, type Mes
 import { appendSystemMessage, directInvoke, getTurnState, hostSkipCurrent, setMuted, setReplyMode, updateRoomTopic, createClient, createRoomReport, endRoom as endRoomApi, reactivateRoom as reactivateRoomApi, removeParticipant, type TurnState } from '@agent-room/upstash-client';
 import { ENV } from '../env.js';
 import { copyText } from '../lib/copy.js';
+import { showToast } from '../components/Toast.js';
+import {
+  firstMessageSeq,
+  isMessageSeqInRange,
+  lastMessageSeq,
+  parseFloorJumpInput,
+  parseMessageSeqParam,
+  preserveMsgQuery,
+} from '../lib/messageLinks.js';
 import {
   chatTrackWidthClass,
   desktopGridColsClass,
@@ -69,6 +78,7 @@ const TEXTAREA_MIN_HEIGHT = 42;
 export function Room() {
   const { code = '' } = useParams();
   const navigate = useNavigate();
+  const location = useLocation();
   // Identity is whatever Join wrote into sessionStorage. If it's missing
   // (visiting /r/CODE without going through Join — e.g. an invite link
   // someone forwarded after pruning the path), we redirect to /j/CODE
@@ -76,9 +86,11 @@ export function Room() {
   // silently impersonated the host for any unknown visitor.
   const [self, _setSelf] = useState<SelfIdentity | null>(() => readStoredSelf(code));
   useEffect(() => {
-    if (!self) navigate(`/j/${code}`, { replace: true });
-  }, [self, code, navigate]);
-  const { room, messages, error, offline, sendMessage, refreshRoom, forceRefresh } = useRoom(code, self?.name ?? '');
+    if (!self) navigate(`/j/${code}${preserveMsgQuery(location.search)}`, { replace: true });
+  }, [self, code, location.search, navigate]);
+  const { room, messages, totalCount, messagesLoaded, error, offline, sendMessage, refreshRoom, forceRefresh } = useRoom(code, self?.name ?? '');
+  const firstSeq = firstMessageSeq(totalCount, messages.length);
+  const lastSeq = lastMessageSeq(totalCount, messages.length);
   const [text, setText] = useState('');
   const [attachments, setAttachments] = useState<MessageAttachment[]>([]);
   const [attachBusy, setAttachBusy] = useState(false);
@@ -104,6 +116,10 @@ export function Room() {
   const stickToBottomRef = useRef(true);
   const [unseenCount, setUnseenCount] = useState(0);
   const seenLengthRef = useRef(0);
+  const [jumpInput, setJumpInput] = useState('');
+  const [highlightedSeq, setHighlightedSeq] = useState<number | null>(null);
+  const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const handledDeepLinkRef = useRef<string | null>(null);
   const [editingTopic, setEditingTopic] = useState(false);
   const [topicDraft, setTopicDraft] = useState('');
   const [topicSaving, setTopicSaving] = useState(false);
@@ -587,6 +603,11 @@ export function Room() {
   }, [messages, normalizedSearchQuery, effectiveAuthorFilter, effectiveHideSystem, mentionNames]);
 
   const { visibleMessages, hitRanges, totalHits: searchHitCount } = searchPlan;
+  const seqByMessageId = useMemo(() => {
+    const map = new Map<number, number>();
+    messages.forEach((m, idx) => map.set(m.id, firstSeq + idx));
+    return map;
+  }, [messages, firstSeq]);
   const effectiveActiveHitIndex = searchHitCount === 0
     ? -1
     : Math.min(Math.max(activeHitIndex, 0), searchHitCount - 1);
@@ -598,6 +619,56 @@ export function Room() {
     setHideSystem(false);
     setActiveHitIndex(0);
   }, []);
+
+  const jumpToMessage = useCallback((seq: number) => {
+    if (!Number.isSafeInteger(seq) || seq < 1) return;
+    stickToBottomRef.current = false;
+    setMobilePanel('chat');
+    if (isFiltering && !document.getElementById(`msg-seq-${seq}`)) {
+      closeSearch();
+    }
+    setHighlightedSeq(seq);
+    if (highlightTimerRef.current) clearTimeout(highlightTimerRef.current);
+    highlightTimerRef.current = setTimeout(() => {
+      setHighlightedSeq(null);
+      highlightTimerRef.current = null;
+    }, 2200);
+    requestAnimationFrame(() => {
+      const target = document.getElementById(`msg-seq-${seq}`);
+      if (!target) return;
+      const calm = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+      target.scrollIntoView({ behavior: calm ? 'auto' : 'smooth', block: 'center' });
+    });
+  }, [isFiltering, closeSearch]);
+
+  useEffect(() => () => {
+    if (highlightTimerRef.current) clearTimeout(highlightTimerRef.current);
+  }, []);
+
+  // Honor `?msg=N` deep links once the initial message fetch completes.
+  useEffect(() => {
+    if (!feedMounted || !messagesLoaded) return;
+    const seq = parseMessageSeqParam(location.search);
+    const key = `${code}:${location.search}`;
+    if (!seq || handledDeepLinkRef.current === key) return;
+    handledDeepLinkRef.current = key;
+    if (!isMessageSeqInRange(seq, firstSeq, lastSeq)) {
+      showToast('That message is no longer in this room');
+      return;
+    }
+    jumpToMessage(seq);
+  }, [feedMounted, messagesLoaded, firstSeq, lastSeq, code, location.search, jumpToMessage]);
+
+  function submitFloorJump() {
+    const seq = parseFloorJumpInput(jumpInput);
+    if (!seq) return;
+    if (!isMessageSeqInRange(seq, firstSeq, lastSeq)) {
+      showToast('That message is no longer in this room');
+      return;
+    }
+    jumpToMessage(seq);
+    setJumpInput('');
+  }
 
   const openSearch = useCallback(() => {
     setSearchOpen(true);
@@ -1251,6 +1322,7 @@ export function Room() {
               room={room}
               messages={messages}
               tasks={taskBoard.board?.tasks ?? NO_TASKS}
+              firstSeq={firstSeq}
               reportBusy={reportBusy}
               onExportReport={messages.length > 0 ? handleExportReport : undefined}
             />
@@ -1658,6 +1730,25 @@ export function Room() {
                   ))}
                 </div>
                 {messages.length > 0 && (
+                  <form
+                    onSubmit={e => { e.preventDefault(); submitFloorJump(); }}
+                    title={`Jump to message #${firstSeq}–#${lastSeq}`}
+                    className="inline-flex items-center gap-1 rounded-md border border-border-faint bg-surface-softer px-2 py-1 text-[11px] text-ink-soft focus-within:border-accent focus-within:bg-surface"
+                  >
+                    <span className="font-mono text-ink-faint">#</span>
+                    <input
+                      type="text"
+                      inputMode="numeric"
+                      value={jumpInput}
+                      onChange={e => setJumpInput(e.target.value.replace(/[^\d#]/g, ''))}
+                      placeholder="Jump"
+                      aria-label="Jump to message number"
+                      className="w-11 bg-transparent font-mono text-[11px] text-ink outline-none placeholder:text-ink-faint"
+                    />
+                    <span className="font-mono text-[10px] text-ink-faint">/ {lastSeq}</span>
+                  </form>
+                )}
+                {messages.length > 0 && (
                   <button
                     type="button"
                     onClick={() => (searchOpen ? closeSearch() : openSearch())}
@@ -1674,6 +1765,30 @@ export function Room() {
                 {ended && <span className="text-[10px] font-semibold text-red-500">Ended</span>}
               </div>
             </div>
+            {messages.length > 0 && (
+              <div className="flex lg:hidden items-center justify-between gap-2 px-3 py-1.5 border-b border-border-faint bg-surface">
+                <span className="text-[11px] font-medium text-ink-soft">
+                  {firstSeq > 1 ? `#${firstSeq}–#${lastSeq}` : `${lastSeq} messages`}
+                </span>
+                <form
+                  onSubmit={e => { e.preventDefault(); submitFloorJump(); }}
+                  title={`Jump to message #${firstSeq}–#${lastSeq}`}
+                  className="inline-flex items-center gap-1 rounded-md border border-border-faint bg-surface-softer px-2 py-1 text-[12px] text-ink-soft focus-within:border-accent focus-within:bg-surface"
+                >
+                  <span className="font-mono text-ink-faint">#</span>
+                  <input
+                    type="text"
+                    inputMode="numeric"
+                    value={jumpInput}
+                    onChange={e => setJumpInput(e.target.value.replace(/[^\d#]/g, ''))}
+                    placeholder="Jump"
+                    aria-label="Jump to message number"
+                    className="w-12 bg-transparent font-mono text-[12px] text-ink outline-none placeholder:text-ink-faint"
+                  />
+                  <span className="font-mono text-[11px] text-ink-faint">/ {lastSeq}</span>
+                </form>
+              </div>
+            )}
 
             {searchOpen && (
               <div className="flex flex-wrap items-center gap-2 border-b border-border-faint bg-surface-softer px-3.5 sm:px-5 py-2 text-xs">
@@ -1762,6 +1877,7 @@ export function Room() {
               )}
               <MentionNamesProvider value={mentionNames}>
                 {visibleMessages.map(m => {
+                  const seq = seqByMessageId.get(m.id);
                   const range = hitRanges.get(m.id);
                   const activeLocalHitIndex = range
                     && effectiveActiveHitIndex >= range.start
@@ -1772,6 +1888,9 @@ export function Room() {
                     <Bubble
                       key={m.id}
                       message={m}
+                      seq={seq}
+                      roomCode={code}
+                      highlighted={seq !== undefined && highlightedSeq === seq}
                       widthMode={layoutPrefs.chatWidth}
                       highlightQuery={normalizedSearchQuery}
                       activeLocalHitIndex={activeLocalHitIndex}

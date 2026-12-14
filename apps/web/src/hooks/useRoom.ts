@@ -17,18 +17,30 @@ import {
   RoomNotFoundError,
 } from '@agent-room/upstash-client';
 import { createOfflineTracker } from '../lib/offlineDebounce.js';
+import { reconcileFetchedMessages } from '../lib/messageLinks.js';
 import { ENV } from '../env.js';
 
 interface UseRoomState {
   room: Room | null;
   messages: Message[];
+  /** Absolute count of messages ever appended (for stable #seq numbering past 500). */
+  totalCount: number;
+  /** True once at least one message list fetch has completed for the current room. */
+  messagesLoaded: boolean;
   error: string | null;
   /** Polls are failing but the room is still on screen; cleared by the next success. */
   offline: boolean;
 }
 
 export function useRoom(code: string, selfName: string) {
-  const [state, setState] = useState<UseRoomState>({ room: null, messages: [], error: null, offline: false });
+  const [state, setState] = useState<UseRoomState>({
+    room: null,
+    messages: [],
+    totalCount: 0,
+    messagesLoaded: false,
+    error: null,
+    offline: false,
+  });
   // A failed poll used to replace the whole room with a red error that never
   // went away, even though the next poll a second later would have worked.
   // Once the room has loaded, a failure only raises the "reconnecting" banner
@@ -48,23 +60,20 @@ export function useRoom(code: string, selfName: string) {
     setState(s => (s.offline ? { ...s, offline: false } : s));
   }, []);
   const cursor = useRef(0);
+  // Sends whose `appendMessage` RPC has not yet resolved. Deleted as soon as
+  // `appendMessage` resolves so `totalCount = total + pendingCount` never stays
+  // off-by-one when a concurrent poll advances `cursor` past our message.
+  const pendingOptimisticIdsRef = useRef<Set<number>>(new Set());
+  // Local optimistic copies awaiting server-order reconciliation: maps msg.id
+  // to the poll generation at which `appendMessage` resolved (`null` while in
+  // flight). A subsequent poll with `gen > resolvedGen` can safely retire it
+  // even if an earlier overlapping poll already advanced `cursor` past it.
+  const unconfirmedOptimisticRef = useRef<Map<number, number | null>>(new Map());
+  const pollGenRef = useRef(0);
   const clientRef = useRef(createClient(ENV.upstash));
 
-  // In-flight guard with TIMEOUT escape hatch. Two failure modes we hit:
-  //
-  // 1. WITHOUT a guard, two setInterval fires can overlap. Robin's console
-  //    showed `fire {cursor: 71}` followed 700ms later by `fire {cursor: 71}`
-  //    again, both reading the same cursor and both running `cursor +=
-  //    fresh.length` blindly → cursor over-advanced past list length →
-  //    every subsequent poll returned [] forever (symptom: foreground tab,
-  //    polling alive, but new messages don't surface until ⟳ Sync).
-  //
-  // 2. WITH a naive boolean guard, if Redis hangs silently the `await` never
-  //    resolves, finally never runs, every subsequent poll bails forever.
-  //    Same end-user symptom from a different angle.
-  //
-  // Fix: timestamp guard. A poll bails ONLY if a prior poll started < 10s
-  // ago. Anything older is presumed dead and replaced.
+  // In-flight guard with TIMEOUT escape hatch: a poll bails ONLY if a prior
+  // poll started < 10s ago. Anything older is presumed dead and replaced.
   const inFlightRef = useRef<number | null>(null);
   const pullMessages = useCallback(async () => {
     const tNow = Date.now();
@@ -72,21 +81,20 @@ export function useRoom(code: string, selfName: string) {
       return;
     }
     inFlightRef.current = tNow;
-    // TEMPORARY instrumentation — remove once Robin confirms the foreground
-    // sync bug ("agent message doesn't appear unless I hit Sync") is fixed.
-    const traceTag = `[useRoom:${code.slice(0, 3)}]`;
-    const startedAt = Date.now();
-    console.debug(traceTag, 'pullMessages.fire', { cursor: cursor.current, t: startedAt });
+    const myGen = ++pollGenRef.current;
+
+    const pruneUnconfirmed = (fetched: readonly Message[]) => {
+      for (const m of fetched) unconfirmedOptimisticRef.current.delete(m.id);
+      for (const [id, resolvedGen] of unconfirmedOptimisticRef.current) {
+        if (resolvedGen !== null && myGen > resolvedGen) {
+          unconfirmedOptimisticRef.current.delete(id);
+        }
+      }
+    };
+
     try {
       const fresh = await listMessages(clientRef.current, code, cursor.current);
       pollOk();
-      console.debug(traceTag, 'pullMessages.fetched', {
-        fresh: fresh.length,
-        ms: Date.now() - startedAt,
-        senders: fresh.map(m => `${m.name}(${m.client})`),
-        ids: fresh.map(m => m.id),
-        cursorBefore: cursor.current,
-      });
       if (fresh.length === 0) {
         // Self-heal: if our local cursor has somehow over-advanced past
         // the server's absolute counter (network race / earlier bug /
@@ -97,44 +105,49 @@ export function useRoom(code: string, selfName: string) {
           cursor.current = 0;
           const recover = await listMessages(clientRef.current, code, 0);
           cursor.current = total;
+          const unconfirmedSnapshot = new Set(unconfirmedOptimisticRef.current.keys());
+          pruneUnconfirmed(recover);
           setState(s => {
-            const seen = new Set(s.messages.map(m => m.id));
-            const deduped = recover.filter(m => !seen.has(m.id));
-            if (deduped.length === 0) return s;
-            return { ...s, messages: [...s.messages, ...deduped] };
+            const { messages: nextMessages, changed } = reconcileFetchedMessages(
+              s.messages,
+              recover,
+              unconfirmedSnapshot,
+            );
+            const nextTotal = Math.max(nextMessages.length, total + pendingOptimisticIdsRef.current.size);
+            if (!changed && s.messagesLoaded && s.totalCount === nextTotal) return s;
+            return { ...s, messages: nextMessages, totalCount: nextTotal, messagesLoaded: true };
           });
+          return;
         }
+        pruneUnconfirmed([]);
+        setState(s => {
+          const nextTotal = total !== null
+            ? Math.max(s.messages.length, total + pendingOptimisticIdsRef.current.size)
+            : Math.max(s.totalCount, s.messages.length);
+          if (s.messagesLoaded && s.totalCount === nextTotal) return s;
+          return { ...s, totalCount: nextTotal, messagesLoaded: true };
+        });
         return;
       }
-      // CRITICAL: anchor cursor to the server's absolute counter, never
-      // blind-increment by fresh.length. The blind path lets cursor drift
-      // ahead under concurrent fires / window-focus refreshes etc., and
-      // once cursor sits past a real message's index that message is
-      // permanently invisible to the polling path (only forceRefresh from
-      // cursor=0 recovers it). This is the bug Robin's traces caught:
-      // his PING was at list index 78 but cursor was already 79 by the
-      // time anyone polled, so listMessages(..., 79) skipped right over.
-      //
-      // Setting cursor.current = total enforces "we've now seen exactly
-      // what the server has" regardless of how the local arithmetic went.
-      // Two concurrent polls will both write the same value → no drift.
+      // Anchor cursor to the server's absolute counter so concurrent polls
+      // converge on the same value instead of blind-incrementing past messages.
       const total = await getMessageTotalCount(clientRef.current, code);
       cursor.current = total ?? (cursor.current + fresh.length);
+      const unconfirmedSnapshot = new Set(unconfirmedOptimisticRef.current.keys());
+      pruneUnconfirmed(fresh);
       setState(s => {
-        const seen = new Set(s.messages.map(m => m.id));
-        const deduped = fresh.filter(m => !seen.has(m.id));
-        console.debug(traceTag, 'pullMessages.dedup', {
-          freshIds: fresh.map(m => m.id),
-          existingCount: s.messages.length,
-          dedupedCount: deduped.length,
-          newCursor: cursor.current,
-          serverTotal: total,
-        });
-        if (deduped.length === 0) return s;
-        return { ...s, messages: [...s.messages, ...deduped] };
+        const { messages: nextMessages, changed, newlyAddedCount } = reconcileFetchedMessages(
+          s.messages,
+          fresh,
+          unconfirmedSnapshot,
+        );
+        const nextTotal = total !== null
+          ? Math.max(nextMessages.length, total + pendingOptimisticIdsRef.current.size)
+          : Math.max(nextMessages.length, s.totalCount + newlyAddedCount);
+        if (!changed && s.messagesLoaded && s.totalCount === nextTotal) return s;
+        return { ...s, messages: nextMessages, totalCount: nextTotal, messagesLoaded: true };
       });
     } catch (e) {
-      console.debug(traceTag, 'pullMessages.error', e);
       pollFailed(e);
     } finally {
       inFlightRef.current = null;
@@ -157,14 +170,6 @@ export function useRoom(code: string, selfName: string) {
   // fresh sync, not a resumed poll from stale state) and exposed as
   // `forceRefresh` so the Room UI can offer a manual "Reconnect" button
   // when users see stale data.
-  //
-  // Why this exists: the original implementation only paused/resumed the
-  // polling intervals on visibilitychange. If the tab was hidden long
-  // enough for messages to arrive AND the cursor diverge, resuming polling
-  // would happily fetch from the stale cursor, miss nothing, and look
-  // healthy — but the user sees an empty room because no individual fetch
-  // ever caught up the gap. Now visibility-resume always re-syncs from
-  // cursor 0 with dedup, so the user sees the room as it actually is.
   const forceRefresh = useCallback(async () => {
     cursor.current = 0;
     try {
@@ -175,9 +180,18 @@ export function useRoom(code: string, selfName: string) {
       ]);
       // Match server-side logical cursor (counter) so polling stays correct after LTRIM; legacy rooms fall back.
       cursor.current = total ?? fresh.length;
+      pendingOptimisticIdsRef.current.clear();
+      unconfirmedOptimisticRef.current.clear();
       loadedRef.current = true;
       offlineRef.current.ok();
-      setState({ room: r, messages: fresh, error: null, offline: false });
+      setState({
+        room: r,
+        messages: fresh,
+        totalCount: Math.max(fresh.length, total ?? fresh.length),
+        messagesLoaded: true,
+        error: null,
+        offline: false,
+      });
     } catch (e) {
       pollFailed(e);
     }
@@ -185,9 +199,11 @@ export function useRoom(code: string, selfName: string) {
 
   useEffect(() => {
     cursor.current = 0;
+    pendingOptimisticIdsRef.current.clear();
+    unconfirmedOptimisticRef.current.clear();
     loadedRef.current = false;
     offlineRef.current.ok();
-    setState({ room: null, messages: [], error: null, offline: false });
+    setState({ room: null, messages: [], totalCount: 0, messagesLoaded: false, error: null, offline: false });
 
     let msgTimer: ReturnType<typeof setInterval> | null = null;
     let roomTimer: ReturnType<typeof setInterval> | null = null;
@@ -212,11 +228,6 @@ export function useRoom(code: string, selfName: string) {
       }, HEARTBEAT_MS);
     };
 
-    // When the tab is hidden (common: founder works in Cursor while the room
-    // stays open in another window), **fully stopping** polling meant new
-    // agent messages never arrived until a manual refresh — confusing next to
-    // IDE-side tooling that keeps streaming. We **slow down** instead of
-    // stopping to stay within reasonable Upstash budget (spec §5.5).
     const onVis = () => {
       stop();
       if (document.hidden) {
@@ -227,8 +238,6 @@ export function useRoom(code: string, selfName: string) {
     };
     document.addEventListener('visibilitychange', onVis);
 
-    // When alt-tabbing back to the browser, `focus` can fire without a
-    // reliable `visibilitychange` in some edge cases — catch up incrementally.
     let focusDebounce: ReturnType<typeof setTimeout> | null = null;
     const onWinFocus = () => {
       if (document.hidden) return;
@@ -252,33 +261,35 @@ export function useRoom(code: string, selfName: string) {
   }, [code, selfName, pullRoom, pullMessages, forceRefresh]);
 
   const sendMessage = useCallback(async (msg: Message) => {
-    // Optimistic render: add to local state IMMEDIATELY so the sender
-    // sees their own message in the feed without waiting for the
-    // round-trip to Upstash + the follow-up pullMessages. Without this,
-    // hitting Enter shows a ~800-1500ms delay before the message
-    // appears, which feels like the app froze. Slack / Discord /
-    // iMessage all do this.
-    //
-    // Dedup safety: pullMessages will fetch this same msg back from
-    // Redis (same id we just RPUSHed) and skip it via the Set-membership
-    // dedup. So no duplicate render.
+    pendingOptimisticIdsRef.current.add(msg.id);
+    unconfirmedOptimisticRef.current.set(msg.id, null);
     setState(s => {
       if (s.messages.some(m => m.id === msg.id)) return s;
-      return { ...s, messages: [...s.messages, msg] };
+      const nextMessages = [...s.messages, msg];
+      return { ...s, messages: nextMessages, totalCount: Math.max(nextMessages.length, s.totalCount + 1) };
     });
 
     try {
       await appendMessage(clientRef.current, code, msg);
+      // Clear pending count immediately on resolve — every server count read
+      // after this point already includes `msg`.
+      pendingOptimisticIdsRef.current.delete(msg.id);
+      if (unconfirmedOptimisticRef.current.has(msg.id)) {
+        unconfirmedOptimisticRef.current.set(msg.id, pollGenRef.current);
+      }
       await pullMessages();
     } catch (e) {
-      // Roll back the optimistic add — server didn't accept the message.
-      // The composer's catch in Room.tsx restores the draft text so the
-      // user can retry. This keeps state honest if the network failed
-      // or appendMessage rejected (e.g. host muted us).
-      setState(s => ({
-        ...s,
-        messages: s.messages.filter(m => m.id !== msg.id),
-      }));
+      pendingOptimisticIdsRef.current.delete(msg.id);
+      unconfirmedOptimisticRef.current.delete(msg.id);
+      setState(s => {
+        const nextMessages = s.messages.filter(m => m.id !== msg.id);
+        const removed = nextMessages.length < s.messages.length;
+        return {
+          ...s,
+          messages: nextMessages,
+          totalCount: removed ? Math.max(nextMessages.length, s.totalCount - 1) : s.totalCount,
+        };
+      });
       throw e;
     }
   }, [code, pullMessages]);

@@ -12,6 +12,8 @@ export interface RoomExportInput {
   room: Room;
   messages: readonly Message[];
   tasks: readonly Task[];
+  /** 1-based absolute sequence number of `messages[0]` (defaults to 1). */
+  firstSeq?: number;
   exportedAt?: Date;
 }
 
@@ -50,8 +52,13 @@ function escapeTableCell(value: string): string {
 /** Render room metadata, extracted artifacts, and full transcript as Markdown. */
 export function buildDiscussionMarkdown(input: RoomExportInput): string {
   const { room, messages } = input;
+  const firstSeq = input.firstSeq && input.firstSeq > 1 ? input.firstSeq : 1;
+  const lastSeq = messages.length > 0 ? firstSeq + messages.length - 1 : 0;
   const exportedAt = input.exportedAt ?? new Date();
   const artifacts = extractArtifacts(messages as Message[]);
+  const messagesSummary = firstSeq > 1 && messages.length > 0
+    ? `${messages.length} retained (#${firstSeq}–#${lastSeq}; earlier messages trimmed)`
+    : String(messages.length);
   const lines: string[] = [
     `# ${room.topic}`,
     '',
@@ -60,7 +67,7 @@ export function buildDiscussionMarkdown(input: RoomExportInput): string {
     `- **Host:** ${room.createdBy}`,
     `- **Created:** ${formatUtcIso(room.createdAt)}`,
     `- **Exported:** ${formatUtcIso(exportedAt.getTime())}`,
-    `- **Messages:** ${messages.length}`,
+    `- **Messages:** ${messagesSummary}`,
     '',
     '## Participants',
     '',
@@ -86,7 +93,7 @@ export function buildDiscussionMarkdown(input: RoomExportInput): string {
   }
 
   messages.forEach((m, idx) => {
-    const seq = idx + 1;
+    const seq = firstSeq + idx;
     const ts = formatUtcIso(m.time);
     const body = repairMojibake(normalizeEscapedWhitespace(m.text)).trim();
     if (m.type === 'sys') {

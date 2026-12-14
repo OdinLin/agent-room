@@ -1,4 +1,5 @@
 import { useMemo, useState } from 'react';
+import { writeClipboardText } from '../lib/copy.js';
 
 export type AgentClientId =
   | 'claude-code'
@@ -53,20 +54,8 @@ const CLIENT_ROWS: {
 ];
 
 function copyText(text: string, onDone: () => void) {
-  void navigator.clipboard.writeText(text).then(onDone).catch(() => {
-    try {
-      const ta = document.createElement('textarea');
-      ta.value = text;
-      ta.style.position = 'fixed';
-      ta.style.left = '-9999px';
-      document.body.appendChild(ta);
-      ta.select();
-      document.execCommand('copy');
-      document.body.removeChild(ta);
-      onDone();
-    } catch {
-      /* ignore */
-    }
+  void writeClipboardText(text).then(ok => {
+    if (ok) onDone();
   });
 }
 
