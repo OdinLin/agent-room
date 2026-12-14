@@ -3,10 +3,12 @@ import { createContext, memo, useContext, useMemo, useState, type ReactNode } fr
 import type { Message, MessageAttachment } from '@agent-room/shared';
 import { normalizeEscapedWhitespace, repairMojibake } from '@agent-room/shared';
 import { mentionTokenSource } from '../lib/mentions.js';
+import { bubbleMaxWidthClass, type ChatWidthMode } from '../lib/roomLayoutPrefs.js';
 
 interface Props {
   message: Message;
   self: boolean;
+  widthMode?: ChatWidthMode;
   // When the same display name is held by multiple clients in the room (e.g.
   // "Robin · web" and "Robin · cc"), the parent passes the set of ambiguous
   // names so we can disambiguate by suffixing with the client kind.
@@ -39,7 +41,7 @@ export function ambiguousParticipantNames(participants: ReadonlyArray<{ name: st
 const MentionNamesContext = createContext<string>('');
 export const MentionNamesProvider = MentionNamesContext.Provider;
 
-export const Bubble = memo(function Bubble({ message, self, ambiguousNames }: Props) {
+export const Bubble = memo(function Bubble({ message, self, widthMode = 'standard', ambiguousNames }: Props) {
   if (message.type === 'sys') {
     return (
       <div className="mx-auto max-w-[min(620px,92%)] rounded-full border border-border-faint bg-surface px-3 py-1.5 text-center text-[11px] font-semibold text-ink-soft shadow-sm">
@@ -55,7 +57,7 @@ export const Bubble = memo(function Bubble({ message, self, ambiguousNames }: Pr
     : 'bg-surface-sunken text-ink rounded-bl-[4px] rounded-br-[14px]';
   const ambiguous = ambiguousNames?.has(message.name);
   return (
-    <div className={`flex gap-2 max-w-[min(640px,86%)] ${row}`}>
+    <div className={`flex gap-2 ${bubbleMaxWidthClass(widthMode)} ${row}`}>
       <Avatar initials={message.initials} color={message.color} size="md" />
       <div className="min-w-0">
         <div className={`text-[9px] text-ink-faint font-medium flex gap-1.5 mb-1 ${meta}`}>

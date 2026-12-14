@@ -19,6 +19,14 @@ import { PRESENCE_STALE_MS, PRESENCE_DISCONNECTED_MS, extractArtifacts, type Mes
 import { appendSystemMessage, directInvoke, getTurnState, hostSkipCurrent, setMuted, setReplyMode, updateRoomTopic, createClient, createRoomReport, endRoom as endRoomApi, reactivateRoom as reactivateRoomApi, removeParticipant, type TurnState } from '@agent-room/upstash-client';
 import { ENV } from '../env.js';
 import { copyText } from '../lib/copy.js';
+import {
+  chatTrackWidthClass,
+  desktopGridColsClass,
+  loadRoomLayoutPrefs,
+  saveRoomLayoutPrefs,
+  type ChatWidthMode,
+  type RoomLayoutPrefs,
+} from '../lib/roomLayoutPrefs.js';
 import { templateById } from '../lib/templates.js';
 import { ALLOWED_ATTACHMENT_TYPES, MAX_ATTACHMENTS_PER_MESSAGE, deleteRoomBlobs, formatBytes, uploadAttachment } from '../lib/upload.js';
 
@@ -85,6 +93,9 @@ export function Room() {
   const [topicSaving, setTopicSaving] = useState(false);
   const topicInputRef = useRef<HTMLInputElement>(null);
   const topicCommittedRef = useRef(false);
+  const [layoutPrefs, setLayoutPrefs] = useState<RoomLayoutPrefs>(loadRoomLayoutPrefs);
+  const [leaving, setLeaving] = useState(false);
+  const leavingRef = useRef(false);
 
   // Auto-grow the textarea: shrink to min, then expand to scrollHeight up to max.
   // Runs after every value change (typed, pasted, Draft injected, voice transcript).
@@ -184,7 +195,7 @@ export function Room() {
   // and show a toast to make it not feel like a network glitch.
   const sawSelfRef = useRef(false);
   useEffect(() => {
-    if (!room || !self || ended) return;
+    if (!room || !self || ended || leavingRef.current) return;
     const presentNow = room.participants.some(p => p.name === self.name && p.client === 'web');
     if (presentNow) {
       sawSelfRef.current = true;
@@ -445,6 +456,46 @@ export function Room() {
       showToast(e instanceof Error ? e.message : 'Failed to rename room');
     } finally {
       setTopicSaving(false);
+    }
+  }
+
+  const updateLayoutPrefs = useCallback((patch: Partial<RoomLayoutPrefs>) => {
+    setLayoutPrefs(prev => {
+      const next = { ...prev, ...patch };
+      saveRoomLayoutPrefs(next);
+      return next;
+    });
+  }, []);
+
+  async function handleLeaveRoom() {
+    if (!room || !self || room.createdBy === self.name || leavingRef.current) return;
+    if (!confirm('Leave this room? You will be removed from the participant list.')) return;
+    leavingRef.current = true;
+    setLeaving(true);
+    try {
+      const client = createClient(ENV.upstash);
+      const nowMs = Date.now();
+      await appendSystemMessage(client, code, {
+        id: nowMs,
+        type: 'sys',
+        name: 'system',
+        role: '',
+        initials: 'AR',
+        color: '#5B6AFF',
+        client: 'cc',
+        text: `${self.name} left the room`,
+        time: nowMs,
+      }).catch(() => { /* best-effort announcement */ });
+      await removeParticipant(client, code, self.name, self.name, 'web');
+      sessionStorage.removeItem(`room:${code}:self`);
+      const { showToast } = await import('../components/Toast.js');
+      showToast('Left the room');
+      navigate(`/j/${code}`, { replace: true });
+    } catch (e) {
+      leavingRef.current = false;
+      const { showToast } = await import('../components/Toast.js');
+      showToast(e instanceof Error ? e.message : 'Failed to leave room');
+      setLeaving(false);
     }
   }
 
@@ -999,10 +1050,37 @@ export function Room() {
           })}
         </div>
 
-        <div className="min-h-0 min-w-0 flex-1 overflow-x-hidden grid grid-cols-1 grid-rows-[minmax(0,1fr)] lg:grid-cols-[232px_minmax(0,1fr)_344px] bg-surface-soft">
+        <div className={`min-h-0 min-w-0 flex-1 overflow-x-hidden grid grid-cols-1 grid-rows-[minmax(0,1fr)] ${desktopGridColsClass(layoutPrefs.peopleCollapsed, layoutPrefs.tasksCollapsed)} bg-surface-soft`}>
           <aside className={`${mobilePanel === 'people' ? 'flex' : 'hidden'} lg:flex min-h-0 min-w-0 flex-col border-r border-border-faint bg-surface`}>
+            {layoutPrefs.peopleCollapsed && (
+              <button
+                type="button"
+                onClick={() => updateLayoutPrefs({ peopleCollapsed: false })}
+                title="Expand People panel"
+                aria-label="Expand People panel"
+                className="hidden lg:flex h-full w-full flex-col items-center gap-3 py-4 text-ink-soft hover:bg-surface-softer hover:text-ink transition"
+              >
+                <span className="text-xs font-bold">›</span>
+                <span className="text-[10px] font-semibold tracking-wider uppercase [writing-mode:vertical-rl]">People</span>
+                <span className="rounded-full bg-accent-tint px-1.5 py-0.5 text-[10px] font-bold text-accent">
+                  {room.participants.length}
+                </span>
+              </button>
+            )}
+            <div className={`${layoutPrefs.peopleCollapsed ? 'flex lg:hidden' : 'flex'} min-h-0 flex-1 flex-col`}>
             <div className="p-4 border-b border-border-faint">
-              <h2 className="hidden lg:block text-sm font-semibold leading-snug">{room.topic}</h2>
+              <div className="hidden lg:flex items-start justify-between gap-2">
+                <h2 className="min-w-0 flex-1 text-sm font-semibold leading-snug">{room.topic}</h2>
+                <button
+                  type="button"
+                  onClick={() => updateLayoutPrefs({ peopleCollapsed: true })}
+                  title="Collapse People panel"
+                  aria-label="Collapse People panel"
+                  className="shrink-0 rounded-md px-1.5 py-0.5 text-xs text-ink-faint hover:bg-surface-softer hover:text-ink transition"
+                >
+                  ‹
+                </button>
+              </div>
               <div className="hidden lg:block mt-3">
                 <MeetingCodePill code={code} />
               </div>
@@ -1218,27 +1296,68 @@ export function Room() {
                   End
                 </button>
               )}
+              {!ended && room.createdBy !== self.name && (
+                <button
+                  type="button"
+                  disabled={leaving}
+                  onClick={() => { void handleLeaveRoom(); }}
+                  title="Leave this room and remove yourself from the participant list"
+                  className="flex-1 min-h-10 sm:min-h-8 text-[13px] sm:text-xs font-semibold text-red-600 bg-red-50 px-3 rounded-lg transition active:scale-[0.98] hover:bg-red-100 disabled:opacity-50"
+                >
+                  {leaving ? 'Leaving…' : 'Leave'}
+                </button>
+              )}
               <button onClick={() => navigate('/')} className="flex-1 min-h-10 sm:min-h-8 text-[13px] sm:text-xs font-semibold text-ink-muted bg-surface-softer px-3 rounded-lg transition active:scale-[0.98]">
                 Home
               </button>
             </div>
+            </div>
           </aside>
 
           <section className={`${mobilePanel === 'chat' ? 'flex' : 'hidden'} lg:flex min-h-0 min-w-0 flex-col`}>
-            <div className="hidden lg:flex px-5 py-3 border-b border-border-faint bg-surface items-center justify-between">
+            <div className="hidden lg:flex px-5 py-3 border-b border-border-faint bg-surface items-center justify-between gap-3">
               <div>
                 <div className="text-sm font-semibold">Discussion</div>
                 <div className="text-[10px] text-ink-soft">Live room chat</div>
               </div>
-              {ended && <span className="text-[10px] font-semibold text-red-500">Ended</span>}
+              <div className="flex items-center gap-2">
+                <div
+                  role="group"
+                  aria-label="Chat reading width"
+                  className="inline-flex items-center rounded-md border border-border-faint bg-surface-softer p-0.5 text-[10px] font-semibold"
+                >
+                  {([
+                    ['standard', 'Standard'],
+                    ['focused', 'Focused'],
+                    ['wide', 'Wide'],
+                  ] as const satisfies ReadonlyArray<readonly [ChatWidthMode, string]>).map(([mode, label]) => (
+                    <button
+                      key={mode}
+                      type="button"
+                      onClick={() => updateLayoutPrefs({ chatWidth: mode })}
+                      aria-pressed={layoutPrefs.chatWidth === mode}
+                      className={`rounded px-2 py-0.5 transition ${
+                        layoutPrefs.chatWidth === mode
+                          ? 'bg-surface text-accent shadow-xs'
+                          : 'text-ink-soft hover:text-ink'
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+                {ended && <span className="text-[10px] font-semibold text-red-500">Ended</span>}
+              </div>
             </div>
 
-            <div ref={feedRef} className="flex-1 min-w-0 overflow-y-auto overflow-x-hidden p-3 sm:p-5 flex flex-col gap-3 bg-surface-soft relative">
+            <div ref={feedRef} className="flex-1 min-w-0 overflow-y-auto overflow-x-hidden p-3 sm:p-5 bg-surface-soft relative">
+              <div className={`${chatTrackWidthClass(layoutPrefs.chatWidth)} flex min-h-full flex-col gap-3`}>
               <MentionNamesProvider value={mentionNames}>
                 {messages.map(m => (
                   <Bubble
                     key={m.id}
                     message={m}
+                    widthMode={layoutPrefs.chatWidth}
                     self={m.name === self.name}
                     ambiguousNames={ambiguousNames}
                   />
@@ -1293,6 +1412,7 @@ export function Room() {
                   </div>
                 </div>
               )}
+              </div>
             </div>
 
             {ended ? (
@@ -1570,6 +1690,35 @@ export function Room() {
           </section>
 
           <aside className={`${mobilePanel === 'tasks' ? 'flex' : 'hidden'} lg:flex min-h-0 min-w-0 flex-col border-l border-border-faint bg-surface`}>
+            {layoutPrefs.tasksCollapsed && (
+              <button
+                type="button"
+                onClick={() => updateLayoutPrefs({ tasksCollapsed: false })}
+                title="Expand Tasks panel"
+                aria-label="Expand Tasks panel"
+                className="hidden lg:flex h-full w-full flex-col items-center gap-3 py-4 text-ink-soft hover:bg-surface-softer hover:text-ink transition"
+              >
+                <span className="text-xs font-bold">‹</span>
+                <span className="text-[10px] font-semibold tracking-wider uppercase [writing-mode:vertical-rl]">Tasks</span>
+                <span className={`rounded-full px-1.5 py-0.5 text-[10px] font-bold ${reviewTaskCount > 0 ? 'bg-amber-100 text-amber-800' : 'bg-surface-sunken text-ink-muted'}`}>
+                  {reviewTaskCount > 0 ? reviewTaskCount : openTaskCount}
+                </span>
+              </button>
+            )}
+            <div className={`${layoutPrefs.tasksCollapsed ? 'flex lg:hidden' : 'flex'} min-h-0 flex-1 flex-col`}>
+              <div className="hidden lg:flex items-center justify-between border-b border-border-faint px-4 py-2 text-[11px] font-semibold text-ink-muted">
+                <span>Board &amp; Artifacts</span>
+                <button
+                  type="button"
+                  onClick={() => updateLayoutPrefs({ tasksCollapsed: true })}
+                  title="Collapse Tasks panel"
+                  aria-label="Collapse Tasks panel"
+                  className="rounded-md px-1.5 py-0.5 text-xs text-ink-faint hover:bg-surface-softer hover:text-ink transition"
+                >
+                  ›
+                </button>
+              </div>
+              <div className="min-h-0 flex-1 flex flex-col">
             {/*
               The task board the MCP server has always had (room_task: owner,
               a different verifier, evidence, verdicts) but the web client
@@ -1589,6 +1738,8 @@ export function Room() {
               onMention={appendText}
               taskBoard={taskBoard}
             />
+              </div>
+            </div>
           </aside>
         </div>
       </div>

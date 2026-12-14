@@ -24,6 +24,13 @@ describe('Bubble', () => {
     const marked = renderToStaticMarkup(createElement(Bubble, { message, self: false, ambiguousNames: new Set(['Robin']) }));
     expect(marked).toContain('· web');
   });
+
+  it('keeps standard bubble width by default and expands when widthMode is wide', () => {
+    const stdHtml = renderToStaticMarkup(createElement(Bubble, { message, self: false, widthMode: 'standard' }));
+    expect(stdHtml).toContain('max-w-[min(640px,86%)]');
+    const wideHtml = renderToStaticMarkup(createElement(Bubble, { message, self: false, widthMode: 'wide' }));
+    expect(wideHtml).toContain('max-w-[96%]');
+  });
 });
 
 describe('ambiguousParticipantNames', () => {
