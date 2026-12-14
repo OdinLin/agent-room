@@ -919,7 +919,8 @@ export const FULL_TOOLS: ToolDef[] = [
       'patch → targeted edit: prefer unique find + replace; line-range edits (startLine + endLine + replace) require expectedRev. ' +
       'write → create a new doc or replace an existing one (existing docs require expectedRev). Pass idempotencyKey on write/patch for safe retries. ' +
       'history → revision metadata only. diff → unified diff between fromRev and toRev (capped at 16 KB). ' +
-      'freeze / unfreeze / archive / delete → host-only lifecycle controls (frozen docs reject write/patch for everyone; archive/delete frees active doc slots).',
+      'freeze / unfreeze / archive → host-only lifecycle controls (frozen docs reject write/patch for everyone; archive frees active doc slots). ' +
+      'delete → permanently delete a document (host-only, requires hostKey; cannot be undone).',
     inputSchema: {
       type: 'object',
       required: ['code', 'action'],

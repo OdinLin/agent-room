@@ -6,7 +6,7 @@
 // behavioural model of those scripts, not Redis: it does not execute Lua.
 import { vi } from 'vitest';
 
-type Value = string | string[] | Set<string>;
+type Value = string | string[] | Set<string> | Map<string, string>;
 
 export interface FakeRedis {
   store: Map<string, Value>;
@@ -90,10 +90,10 @@ function taskNotification(store: Map<string, Value>, cmd: unknown[]): number {
 }
 
 function docCas(store: Map<string, Value>, cmd: unknown[]): number {
-  const [roomKey, indexKey, docKey, revsKey, activeKey] =
-    cmd.slice(3, 8).map(String) as [string, string, string, string, string];
-  const [mode, expectedRaw, nextRaw, revEntryRaw, slug, maxActiveStr, maxRevsStr, _expireAt, maxTotalStr] =
-    cmd.slice(8).map(String);
+  const [roomKey, indexKey, docKey, revsKey, activeKey, metaKey] =
+    cmd.slice(3, 9).map(String) as [string, string, string, string, string, string];
+  const [mode, expectedRaw, nextRaw, revEntryRaw, slug, maxActiveStr, maxRevsStr, _expireAt, maxTotalStr, metaSummaryRaw] =
+    cmd.slice(9).map(String);
   const roomRaw = str(store, roomKey);
   if (!roomRaw) return -2;
   const room = JSON.parse(roomRaw) as { status: string };
@@ -104,7 +104,7 @@ function docCas(store: Map<string, Value>, cmd: unknown[]): number {
     const activeSet = store.get(activeKey) instanceof Set ? store.get(activeKey) as Set<string> : new Set<string>();
     if (!activeSet.has(slug!) && activeSet.size >= Number(maxActiveStr)) return -4;
     const idxSet = store.get(indexKey) instanceof Set ? store.get(indexKey) as Set<string> : new Set<string>();
-    if (!idxSet.has(slug!) && idxSet.size >= Number(maxTotalStr)) return -4;
+    if (!idxSet.has(slug!) && idxSet.size >= Number(maxTotalStr)) return -6;
     idxSet.add(slug!);
     activeSet.add(slug!);
     store.set(indexKey, idxSet);
@@ -117,6 +117,9 @@ function docCas(store: Map<string, Value>, cmd: unknown[]): number {
     }
   }
   store.set(docKey, nextRaw!);
+  const metaMap = store.get(metaKey) instanceof Map ? store.get(metaKey) as Map<string, string> : new Map<string, string>();
+  metaMap.set(slug!, metaSummaryRaw!);
+  store.set(metaKey, metaMap);
   if (revEntryRaw) {
     const revs = list(store, revsKey);
     revs.push(revEntryRaw);
@@ -127,9 +130,9 @@ function docCas(store: Map<string, Value>, cmd: unknown[]): number {
 }
 
 function docDelete(store: Map<string, Value>, cmd: unknown[]): number {
-  const [roomKey, indexKey, docKey, revsKey, activeKey] =
-    cmd.slice(3, 8).map(String) as [string, string, string, string, string];
-  const slug = String(cmd[8]);
+  const [roomKey, indexKey, docKey, revsKey, activeKey, metaKey] =
+    cmd.slice(3, 9).map(String) as [string, string, string, string, string, string];
+  const slug = String(cmd[9]);
   const roomRaw = str(store, roomKey);
   if (!roomRaw) return -2;
   const room = JSON.parse(roomRaw) as { status: string };
@@ -139,6 +142,8 @@ function docDelete(store: Map<string, Value>, cmd: unknown[]): number {
   if (idxSet instanceof Set) idxSet.delete(slug);
   const activeSet = store.get(activeKey);
   if (activeSet instanceof Set) activeSet.delete(slug);
+  const metaMap = store.get(metaKey);
+  if (metaMap instanceof Map) metaMap.delete(slug);
   store.delete(docKey);
   store.delete(revsKey);
   return 1;
@@ -179,6 +184,30 @@ function run(fake: FakeRedis, cmd: unknown[]): unknown {
     }
     case 'SREM': { const s = store.get(key); if (s instanceof Set) cmd.slice(2).forEach(v => s.delete(String(v))); return 1; }
     case 'SMEMBERS': { const s = store.get(key); return s instanceof Set ? [...s] : []; }
+    case 'HSET': {
+      const m = store.get(key) instanceof Map ? store.get(key) as Map<string, string> : new Map<string, string>();
+      let added = 0;
+      for (let i = 2; i + 1 < cmd.length; i += 2) {
+        const field = String(cmd[i]);
+        if (!m.has(field)) added++;
+        m.set(field, String(cmd[i + 1]));
+      }
+      store.set(key, m);
+      return added;
+    }
+    case 'HDEL': {
+      const m = store.get(key);
+      if (!(m instanceof Map)) return 0;
+      let removed = 0;
+      for (const f of cmd.slice(2)) {
+        if (m.delete(String(f))) removed++;
+      }
+      return removed;
+    }
+    case 'HVALS': {
+      const m = store.get(key);
+      return m instanceof Map ? [...m.values()] : [];
+    }
     case 'EXPIRE': case 'EXPIREAT': case 'PEXPIRE': return 1;
     case 'EVAL': {
       const script = String(cmd[1]);

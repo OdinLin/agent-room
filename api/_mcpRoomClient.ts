@@ -458,7 +458,19 @@ async function dispatchAction(store: UpstashClient, p: Record<string, unknown>):
       }
       case 'docDelete': {
         const actor = agent(p.name);
-        const hostVerified = await isProvenHost(store, code, p.hostKey);
+        const room = await storeGetRoom(store, code);
+        if (room.status === 'ended') throw new RoomClosedError(code);
+        const hostVerified = typeof p.hostKey === 'string'
+          && p.hostKey.length > 0
+          && !!room.hostKeyHash
+          && room.hostKeyHash === await sha256Hex(p.hostKey);
+        if (room.hostKeyHash && !hostVerified) {
+          throw new RemoteRoomApiError(
+            'Permanent document deletion requires the hostKey from room_create.',
+            403,
+            'NotHostError',
+          );
+        }
         const result = await deleteRoomDoc(store, code, str(p.slug), actor, { hostVerified });
         await announceDocUpdate(store, code, `${actor.name} deleted "${result.slug}"`, result.slug, 0, actor.name);
         return result;
@@ -562,7 +574,8 @@ async function dispatchAction(store: UpstashClient, p: Record<string, unknown>):
       throw new RemoteRoomApiError(e.message, 409, 'doc_archived', { slug: e.slug });
     }
     if (e instanceof DocLimitError) {
-      throw new RemoteRoomApiError(e.message, 409, 'doc_limit', { limitCode: e.limitCode });
+      const status = e.limitCode === 'max_bytes' ? 413 : e.limitCode === 'max_metadata' ? 400 : 409;
+      throw new RemoteRoomApiError(e.message, status, 'doc_limit', { limitCode: e.limitCode });
     }
     if (e instanceof DocPatchError) {
       throw new RemoteRoomApiError(e.message, 400, `doc_${e.patchCode}`, {

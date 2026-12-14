@@ -3,7 +3,7 @@
 // line-range patch with expectedRev -> idempotency retry -> history/diff ->
 // large-doc read guard -> host freeze/unfreeze/archive -> ended room read-only.
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { MAX_DOC_INLINE_READ_BYTES, MAX_DOC_SUMMARY_LEN, utf8ByteLength } from '@agent-room/shared';
+import { MAX_DOC_BYTES, MAX_DOC_INLINE_READ_BYTES, MAX_DOC_SUMMARY_LEN, utf8ByteLength } from '@agent-room/shared';
 import { setMuted } from '@agent-room/upstash-client';
 import { installFakeRedis, type FakeRedis } from '../packages/upstash-client/test/fakeRedis.js';
 
@@ -164,7 +164,7 @@ describe('live documents (room_doc) over MCP', () => {
     }));
     expect(mismatch.error).toBe('doc_idempotency_mismatch');
 
-    // Overlong summary rejected
+    // Overlong summary rejected (and maps to HTTP 400 at the client seam, oversize body maps to 413)
     const badSummary = body(await callTool(client, 'full', 'room_doc', {
       code,
       action: 'patch',
@@ -176,6 +176,21 @@ describe('live documents (room_doc) over MCP', () => {
       summary: 'x'.repeat(MAX_DOC_SUMMARY_LEN + 1),
     }));
     expect(badSummary.error).toBe('doc_limit');
+    await expect(client.post({
+      action: 'docWrite',
+      code,
+      name: 'Alpha',
+      slug: 'too-big',
+      content: 'x'.repeat(MAX_DOC_BYTES + 1),
+    })).rejects.toMatchObject({ status: 413, code: 'doc_limit' });
+    await expect(client.post({
+      action: 'docWrite',
+      code,
+      name: 'Alpha',
+      slug: 'bad-meta',
+      content: 'ok',
+      summary: 's'.repeat(MAX_DOC_SUMMARY_LEN + 1),
+    })).rejects.toMatchObject({ status: 400, code: 'doc_limit' });
 
     // Muted participant cannot write or patch and emits no system message
     await setMuted(client.store, code, 'Host', 'Alpha', 'cc', true);
@@ -230,7 +245,32 @@ describe('live documents (room_doc) over MCP', () => {
     expect(utf8ByteLength(rangedBig.content)).toBeLessThanOrEqual(MAX_DOC_INLINE_READ_BYTES);
     expect(rangedBig.hint).toContain('narrower');
 
-    // Non-ASCII Chinese slug works deterministically
+    // Single line exceeding MAX_DOC_INLINE_READ_BYTES returns partialLine: true and warns against line-range patches
+    body(await callTool(client, 'full', 'room_doc', {
+      code,
+      action: 'write',
+      name: 'Alpha',
+      slug: 'giant-line',
+      content: 'a'.repeat(MAX_DOC_INLINE_READ_BYTES + 512),
+    }));
+    const partialRead = body(await callTool(client, 'full', 'room_doc', {
+      code,
+      action: 'read',
+      slug: 'giant-line',
+      startLine: 1,
+      endLine: 1,
+    }));
+    expect(partialRead.partialLine).toBe(true);
+    expect(partialRead.hint).toContain('partialLine: true');
+    body(await callTool(client, 'full', 'room_doc', {
+      code,
+      action: 'delete',
+      name: 'Host',
+      slug: 'giant-line',
+      hostKey,
+    }));
+
+    // Non-ASCII Chinese slug works deterministically; delete requires hostKey even when claiming Host's name
     const zhCreated = body(await callTool(client, 'full', 'room_doc', {
       code,
       action: 'write',
@@ -240,6 +280,20 @@ describe('live documents (room_doc) over MCP', () => {
       content: '# 产品方案\n内容',
     }));
     expect(zhCreated.doc.slug).toMatch(/^doc-[0-9a-f]{8}$/);
+    const unverifiedDel = body(await callTool(client, 'full', 'room_doc', {
+      code,
+      action: 'delete',
+      name: 'Host',
+      slug: '产品方案',
+    }));
+    expect(unverifiedDel.error).toBe('not_host');
+    expect(unverifiedDel.hint).toContain('hostKey');
+    const stillThere = body(await callTool(client, 'full', 'room_doc', {
+      code,
+      action: 'read',
+      slug: '产品方案',
+    }));
+    expect(stillThere.content).toContain('# 产品方案');
     const zhDel = body(await callTool(client, 'full', 'room_doc', {
       code,
       action: 'delete',

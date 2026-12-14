@@ -705,8 +705,8 @@ export const NotApprovedError = MutedError;
 // or MCP UI lets a non-host hit this. Identity is (name, client), same as
 // joinRoom.
 export class NotHostError extends Error {
-  constructor(requester: string, host: string) {
-    super(`Only the host (${host}) can remove participants — requester: ${requester}`);
+  constructor(requester: string, host: string, action = 'remove participants') {
+    super(`Only the host (${host}) can ${action} — requester: ${requester}`);
     this.name = 'NotHostError';
   }
 }

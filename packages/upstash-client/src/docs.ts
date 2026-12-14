@@ -4,6 +4,7 @@
 // writes never contend with or clobber concurrent room mutations:
 //   - `room-docs-index:{code}`         SET of all doc slugs in the room
 //   - `room-docs-active:{code}`        SET of non-archived doc slugs (enforces MAX_DOCS_PER_ROOM)
+//   - `room-docs-meta:{code}`          HASH of slug -> RoomDocSummary JSON (cheap O(N) metadata-only list)
 //   - `room-doc:{code}:{slug}`         JSON of StoredRoomDoc (current rev + bounded idempotency log)
 //   - `room-doc-revs:{code}:{slug}`    LIST of RoomDocRevision snapshots, LTRIMmed to MAX_DOC_REVISIONS
 //
@@ -69,7 +70,7 @@ export class DocConflictError extends UpstashError {
     const who = updatedBy ? ` by ${updatedBy}` : '';
     super(
       expectedRev === undefined
-        ? `Document "${slug}" already exists at rev ${currentRev}${who}. Pass expectedRev: ${currentRev} to update it.`
+        ? `Document "${slug}" already exists (rev ${currentRev}${who}). If you meant to create a separate document, pick a different slug; to replace this document, read it first and pass expectedRev: ${currentRev}.`
         : `Document "${slug}" conflict: expected rev ${expectedRev}, but current rev is ${currentRev}${who}. Read the latest revision and retry.`,
     );
     this.name = 'DocConflictError';
@@ -207,6 +208,7 @@ const MAX_INDEX_DOCS_MULTIPLIER = 3;
 
 export function docIndexKey(code: string): string { return `room-docs-index:${code}`; }
 export function docActiveKey(code: string): string { return `room-docs-active:${code}`; }
+export function docMetaKey(code: string): string { return `room-docs-meta:${code}`; }
 export function docKey(code: string, slug: string): string { return `room-doc:${code}:${slug}`; }
 export function docRevsKey(code: string, slug: string): string { return `room-doc-revs:${code}:${slug}`; }
 
@@ -223,6 +225,7 @@ function roomExpireAtSeconds(room: Room): number {
 //   KEYS[3] = room-doc:{code}:{slug}
 //   KEYS[4] = room-doc-revs:{code}:{slug}
 //   KEYS[5] = room-docs-active:{code}
+//   KEYS[6] = room-docs-meta:{code}
 //   ARGV[1] = 'create' | 'update' | 'archive'
 //   ARGV[2] = expectedDocRaw (ignored on create)
 //   ARGV[3] = nextDocRaw
@@ -232,12 +235,14 @@ function roomExpireAtSeconds(room: Room): number {
 //   ARGV[7] = maxRevs
 //   ARGV[8] = expireAt (epoch seconds)
 //   ARGV[9] = maxTotalIndexDocs
+//   ARGV[10] = metaSummaryRaw
 // Return codes:
 //    1 = committed
 //    0 = CAS conflict (doc created/changed concurrently)
 //   -2 = room not found
 //   -3 = room ended
-//   -4 = max docs limit reached
+//   -4 = max active docs limit reached
+//   -6 = max total index docs limit reached (including archived)
 export const DOC_CAS_SCRIPT = `-- room-doc-cas
 local roomRaw = redis.call('GET', KEYS[1])
 if not roomRaw then return -2 end
@@ -254,7 +259,7 @@ if ARGV[1] == 'create' then
   local inIndex = redis.call('SISMEMBER', KEYS[2], ARGV[5])
   if inIndex == 0 then
     local totalCount = tonumber(redis.call('SCARD', KEYS[2])) or 0
-    if totalCount >= tonumber(ARGV[9]) then return -4 end
+    if totalCount >= tonumber(ARGV[9]) then return -6 end
   end
   redis.call('SADD', KEYS[2], ARGV[5])
   redis.call('EXPIREAT', KEYS[2], tonumber(ARGV[8]))
@@ -268,6 +273,8 @@ else
 end
 redis.call('SET', KEYS[3], ARGV[3])
 redis.call('EXPIREAT', KEYS[3], tonumber(ARGV[8]))
+redis.call('HSET', KEYS[6], ARGV[5], ARGV[10])
+redis.call('EXPIREAT', KEYS[6], tonumber(ARGV[8]))
 if ARGV[4] ~= '' then
   redis.call('RPUSH', KEYS[4], ARGV[4])
   redis.call('LTRIM', KEYS[4], -tonumber(ARGV[7]), -1)
@@ -275,13 +282,14 @@ if ARGV[4] ~= '' then
 end
 return 1`;
 
-// Atomic server-side host delete for a live document (frees index + active slots
+// Atomic server-side host delete for a live document (frees index + active + meta slots
 // and reclaims doc & revision keys).
 //   KEYS[1] = room:{code}
 //   KEYS[2] = room-docs-index:{code}
 //   KEYS[3] = room-doc:{code}:{slug}
 //   KEYS[4] = room-doc-revs:{code}:{slug}
 //   KEYS[5] = room-docs-active:{code}
+//   KEYS[6] = room-docs-meta:{code}
 //   ARGV[1] = slug
 // Return codes:
 //    1 = deleted
@@ -296,6 +304,7 @@ if room.status ~= 'active' then return -3 end
 if not redis.call('GET', KEYS[3]) then return -5 end
 redis.call('SREM', KEYS[2], ARGV[1])
 redis.call('SREM', KEYS[5], ARGV[1])
+redis.call('HDEL', KEYS[6], ARGV[1])
 redis.call('DEL', KEYS[3], KEYS[4])
 return 1`;
 
@@ -481,17 +490,23 @@ async function execDocCas(
   nextDoc: StoredRoomDoc,
   revEntry: RoomDocRevision | null,
   expireAt: number,
+  opts?: { skipSerializedSizeCap?: boolean },
 ): Promise<boolean> {
-  const nextDocRaw = checkSerializedSize(nextDoc);
+  const nextDocRaw = opts?.skipSerializedSizeCap
+    ? JSON.stringify(nextDoc)
+    : checkSerializedSize(nextDoc);
+  const metaSummaryRaw = JSON.stringify(toDocSummary(nextDoc));
+  const maxTotalDocs = MAX_DOCS_PER_ROOM * MAX_INDEX_DOCS_MULTIPLIER;
   const res = Number(await client.command<number>([
     'EVAL',
     DOC_CAS_SCRIPT,
-    '5',
+    '6',
     `room:${code}`,
     docIndexKey(code),
     docKey(code, slug),
     docRevsKey(code, slug),
     docActiveKey(code),
+    docMetaKey(code),
     mode,
     expectedRaw ?? '',
     nextDocRaw,
@@ -500,7 +515,8 @@ async function execDocCas(
     String(MAX_DOCS_PER_ROOM),
     String(MAX_DOC_REVISIONS),
     String(expireAt),
-    String(MAX_DOCS_PER_ROOM * MAX_INDEX_DOCS_MULTIPLIER),
+    String(maxTotalDocs),
+    metaSummaryRaw,
   ]));
   if (res === -2) throw new RoomNotFoundError(code);
   if (res === -3) throw new RoomClosedError(code);
@@ -510,26 +526,50 @@ async function execDocCas(
       `Room already has the maximum of ${MAX_DOCS_PER_ROOM} active documents (archive or delete unused docs to free a slot).`,
     );
   }
+  if (res === -6) {
+    throw new DocLimitError(
+      'max_docs',
+      `Room already has the maximum of ${maxTotalDocs} total documents (including archived). Delete unused docs to free space.`,
+    );
+  }
   return res === 1;
 }
 
-/** List document metadata in a room (never returns body content). */
+/**
+ * List document metadata in a room (never returns body content).
+ * Reads the compact per-room metadata hash (`HVALS`) in one call instead of
+ * fetching every full document body; falls back cleanly to legacy index keys
+ * if a room was written before `room-docs-meta` existed.
+ */
 export async function listRoomDocs(
   client: UpstashClient,
   code: string,
   opts?: { includeArchived?: boolean },
 ): Promise<RoomDocSummary[]> {
   await getRoom(client, code);
-  const slugs = await client.command<string[] | null>(['SMEMBERS', docIndexKey(code)]);
-  if (!Array.isArray(slugs) || slugs.length === 0) return [];
-  const raws = await client.pipeline<string | null>(slugs.map(s => ['GET', docKey(code, s)]));
+  const metaValues = await client.command<string[] | null>(['HVALS', docMetaKey(code)]);
   const docs: RoomDocSummary[] = [];
-  for (const raw of raws) {
-    const parsed = parseStoredDoc(raw);
-    if (!parsed) continue;
-    if (!opts?.includeArchived && parsed.status === 'archived') continue;
-    docs.push(toDocSummary(parsed));
+
+  if (Array.isArray(metaValues) && metaValues.length > 0) {
+    for (const raw of metaValues) {
+      try {
+        const summary = JSON.parse(raw) as RoomDocSummary;
+        if (!opts?.includeArchived && summary.status === 'archived') continue;
+        docs.push(summary);
+      } catch { /* skip malformed entry */ }
+    }
+  } else {
+    const slugs = await client.command<string[] | null>(['SMEMBERS', docIndexKey(code)]);
+    if (!Array.isArray(slugs) || slugs.length === 0) return [];
+    const raws = await client.pipeline<string | null>(slugs.map(s => ['GET', docKey(code, s)]));
+    for (const raw of raws) {
+      const parsed = parseStoredDoc(raw);
+      if (!parsed) continue;
+      if (!opts?.includeArchived && parsed.status === 'archived') continue;
+      docs.push(toDocSummary(parsed));
+    }
   }
+
   docs.sort((a, b) => (b.updatedAt - a.updatedAt) || a.slug.localeCompare(b.slug));
   return docs;
 }
@@ -577,15 +617,16 @@ export async function readRoomDocSlice(
   }
   const slice = sliceDocLines(doc.content, opts?.startLine, opts?.endLine, maxBytes);
   const requestedEnd = opts?.endLine !== undefined ? Math.min(slice.totalLines, Math.floor(opts.endLine)) : slice.totalLines;
-  const hitByteCap = slice.truncated && slice.endLine < requestedEnd;
+  const hitByteCap = slice.truncated && (slice.partialLine === true || slice.endLine < requestedEnd);
+  const hint = slice.partialLine
+    ? `Line ${slice.startLine} exceeds the ${maxBytes}-byte response cap and was cut mid-line (partialLine: true). Do not overwrite line ${slice.startLine} with a line-range patch — use a unique find/replace patch or split the line.`
+    : hitByteCap
+      ? `Output capped at ${maxBytes} bytes (returned lines ${slice.startLine}–${slice.endLine} of ${slice.totalLines}). Call read with a narrower startLine/endLine range to inspect further.`
+      : undefined;
   return {
     doc: toDocSummary(doc),
     ...slice,
-    ...(hitByteCap
-      ? {
-          hint: `Output capped at ${maxBytes} bytes (returned lines ${slice.startLine}–${slice.endLine} of ${slice.totalLines}). Call read with a narrower startLine/endLine range to inspect further.`,
-        }
-      : {}),
+    ...(hint ? { hint } : {}),
   };
 }
 
@@ -921,7 +962,7 @@ export async function setRoomDocStatus(
   const room = await getRoom(client, code);
   if (room.status === 'ended') throw new RoomClosedError(code);
   if (!opts?.hostVerified && actor.name !== room.createdBy) {
-    throw new NotHostError(actor.name, room.createdBy);
+    throw new NotHostError(actor.name, room.createdBy, 'change document status');
   }
   const expireAt = roomExpireAtSeconds(room);
   const now = opts?.now ?? Date.now();
@@ -955,7 +996,9 @@ export async function setRoomDocStatus(
     }
 
     const mode = targetStatus === 'archived' ? 'archive' : 'update';
-    const ok = await execDocCas(client, code, slug, mode, raw, nextDoc, null, expireAt);
+    // Skip serialized size check on status-only transitions so a doc near 128 KB
+    // can always be frozen, unfrozen, or archived.
+    const ok = await execDocCas(client, code, slug, mode, raw, nextDoc, null, expireAt, { skipSerializedSizeCap: true });
     if (ok) {
       return { doc: toDocSummary(nextDoc), changed: true };
     }
@@ -963,7 +1006,7 @@ export async function setRoomDocStatus(
   throw new ConcurrencyError();
 }
 
-/** Host-gated permanent delete: removes doc, revisions, and index/active slots atomically. */
+/** Host-gated permanent delete: removes doc, revisions, and index/active/meta slots atomically. */
 export async function deleteRoomDoc(
   client: UpstashClient,
   code: string,
@@ -975,17 +1018,18 @@ export async function deleteRoomDoc(
   const room = await getRoom(client, code);
   if (room.status === 'ended') throw new RoomClosedError(code);
   if (!opts?.hostVerified && actor.name !== room.createdBy) {
-    throw new NotHostError(actor.name, room.createdBy);
+    throw new NotHostError(actor.name, room.createdBy, 'permanently delete documents');
   }
   const res = Number(await client.command<number>([
     'EVAL',
     DOC_DELETE_SCRIPT,
-    '5',
+    '6',
     `room:${code}`,
     docIndexKey(code),
     docKey(code, slug),
     docRevsKey(code, slug),
     docActiveKey(code),
+    docMetaKey(code),
     slug,
   ]));
   if (res === -2) throw new RoomNotFoundError(code);

@@ -77,7 +77,7 @@ describe('upstash-client live docs', () => {
     // Verify EVAL received exact EXPIREAT = floor(room.createdAt / 1000) + ROOM_TTL_SECONDS
     const evalCmd = fake.log.find(c => c[0] === 'EVAL' && String(c[1]).startsWith('-- room-doc-cas'));
     expect(evalCmd).toBeDefined();
-    expect(Number(evalCmd![15])).toBe(expectedExpireAt);
+    expect(Number(evalCmd![16])).toBe(expectedExpireAt);
 
     // Non-ASCII Chinese slug works deterministically
     const zh = await writeRoomDoc(client, room.code, {
@@ -90,10 +90,14 @@ describe('upstash-client live docs', () => {
     const zhRead = await readRoomDocSlice(client, room.code, '接口契约');
     expect(zhRead.doc.slug).toBe(zh.doc.slug);
 
-    // list returns metadata only (no content)
+    // list returns metadata only (no content) via single HVALS hash read without fetching full doc bodies
+    const logStart = fake.log.length;
     const listed = await listRoomDocs(client, room.code);
     expect(listed).toHaveLength(2);
     expect('content' in listed[0]!).toBe(false);
+    const listCommands = fake.log.slice(logStart);
+    expect(listCommands.some(c => c[0] === 'HVALS')).toBe(true);
+    expect(listCommands.some(c => c[0] === 'GET' && String(c[1]).startsWith('room-doc:'))).toBe(false);
 
     // outline skips code fences and returns accurate line ranges
     const { outline } = await getRoomDocOutline(client, room.code, 'api-contract');
@@ -200,6 +204,13 @@ describe('upstash-client live docs', () => {
       expect(conflict.updatedBy).toBe('Beta');
     }
 
+    // Omitting expectedRev on an existing slug advises picking another slug or passing expectedRev
+    await expect(writeRoomDoc(client, room.code, {
+      slug: 'prd',
+      content: 'accidental collision',
+      actor: { name: 'Alpha', client: 'cc' },
+    })).rejects.toThrow(/pick a different slug.*expectedRev: 2/i);
+
     // Retrying k-v2 with identical payload deduplicates cleanly
     const retryV2 = await writeRoomDoc(client, room.code, {
       slug: 'prd',
@@ -284,9 +295,34 @@ describe('upstash-client live docs', () => {
     // Ranged read with just startLine: 1 is capped to MAX_DOC_INLINE_READ_BYTES
     const rangedBig = await readRoomDocSlice(client, room.code, 'large-spec', { startLine: 1 });
     expect(rangedBig.truncated).toBe(true);
+    expect(rangedBig.partialLine).toBeFalsy();
     expect(utf8ByteLength(rangedBig.content)).toBeLessThanOrEqual(MAX_DOC_INLINE_READ_BYTES);
     expect(rangedBig.endLine).toBeLessThan(600);
     expect(rangedBig.hint).toContain('narrower');
+
+    // Single line exceeding MAX_DOC_INLINE_READ_BYTES surfaces partialLine: true and warns against line-range patches
+    await writeRoomDoc(client, room.code, {
+      slug: 'single-giant-line',
+      content: 'z'.repeat(MAX_DOC_INLINE_READ_BYTES + 1024),
+      actor: { name: 'Alpha', client: 'cc' },
+    });
+    const partialSlice = await readRoomDocSlice(client, room.code, 'single-giant-line', { startLine: 1, endLine: 1 });
+    expect(partialSlice.truncated).toBe(true);
+    expect(partialSlice.partialLine).toBe(true);
+    expect(partialSlice.hint).toContain('partialLine: true');
+    expect(partialSlice.hint).toContain('line-range patch');
+    await deleteRoomDoc(client, room.code, 'single-giant-line', { name: 'Host', client: 'web' });
+
+    // A document right at MAX_DOC_BYTES can still be frozen, unfrozen, and archived by the host
+    await writeRoomDoc(client, room.code, {
+      slug: 'ceiling-doc',
+      content: 'm'.repeat(MAX_DOC_BYTES),
+      actor: { name: 'Alpha', client: 'cc' },
+    });
+    const frozenCeiling = await setRoomDocStatus(client, room.code, 'ceiling-doc', 'frozen', { name: 'Host', client: 'web' });
+    expect(frozenCeiling.doc.status).toBe('frozen');
+    await setRoomDocStatus(client, room.code, 'ceiling-doc', 'archived', { name: 'Host', client: 'web' });
+    await deleteRoomDoc(client, room.code, 'ceiling-doc', { name: 'Host', client: 'web' });
 
     // Full rewrite diff is ALSO capped to MAX_DOC_INLINE_READ_BYTES
     await writeRoomDoc(client, room.code, {
@@ -341,8 +377,10 @@ describe('upstash-client live docs', () => {
     });
     expect(replacement.created).toBe(true);
 
-    // Host delete permanently removes doc and frees slot too
-    await expect(deleteRoomDoc(client, room.code, 'doc-3', { name: 'Alpha', client: 'cc' })).rejects.toThrow(NotHostError);
+    // Host delete permanently removes doc and frees slot too (and NotHostError uses contextual wording)
+    await expect(deleteRoomDoc(client, room.code, 'doc-3', { name: 'Alpha', client: 'cc' })).rejects.toThrow(
+      /Only the host \(Host\) can permanently delete documents/,
+    );
     const del = await deleteRoomDoc(client, room.code, 'doc-3', { name: 'Host', client: 'web' });
     expect(del).toEqual({ slug: 'doc-3', deleted: true });
     await expect(readRoomDocSlice(client, room.code, 'doc-3')).rejects.toThrow(DocNotFoundError);
@@ -386,9 +424,9 @@ describe('upstash-client live docs', () => {
     })).rejects.toThrow(MutedError);
     await setMuted(client, room.code, 'Host', 'Alpha', 'cc', false);
 
-    // Non-host cannot freeze
+    // Non-host cannot freeze (and NotHostError uses contextual wording)
     await expect(setRoomDocStatus(client, room.code, 'spec', 'frozen', { name: 'Alpha', client: 'cc' }))
-      .rejects.toThrow(NotHostError);
+      .rejects.toThrow(/Only the host \(Host\) can change document status/);
 
     // Host freezes doc -> preserves updatedBy/updatedAt and tracks statusChangedBy/At separately
     const frozen = await setRoomDocStatus(client, room.code, 'spec', 'frozen', { name: 'Host', client: 'web' }, { now: 20_000 });

@@ -40,10 +40,12 @@ function fnv1aHex32(input: string): string {
 
 /**
  * Normalize a document slug to lowercase ASCII `[a-z0-9-]`.
- * When an input contains non-ASCII letters/digits (e.g. a Chinese title like
- * `"接口契约"`) and ASCII stripping leaves nothing, falls back to a stable
- * deterministic slug `doc-<8-hex>` so callers using the same non-ASCII string
- * resolve to the same document. Pure punctuation/whitespace still returns `''`.
+ * - Pure ASCII inputs stay clean kebab-case (`"API Contract v2"` -> `"api-contract-v2"`).
+ * - Mixed-script inputs with non-ASCII letters/digits (e.g. `"接口 v2"` vs `"设计 v2"`)
+ *   append a short deterministic hash suffix so distinct titles do not collide on
+ *   their shared ASCII tokens (`"v2-a1b2c3"` vs `"v2-d4e5f6"`).
+ * - Pure non-ASCII inputs fall back to `"doc-<8-hex>"`.
+ * - Empty or punctuation-only inputs return `""`.
  */
 export function normalizeDocSlug(raw: string): string {
   const trimmed = raw.trim();
@@ -54,7 +56,14 @@ export function normalizeDocSlug(raw: string): string {
     .replace(/^-+|-+$/g, '')
     .slice(0, MAX_DOC_SLUG_LEN)
     .replace(/-+$/g, '');
-  if (cleaned) return cleaned;
+  const hasNonAsciiLetterOrDigit = /[^\x00-\x7f]/.test(trimmed) && /[\p{L}\p{N}]/u.test(trimmed.replace(/[\x00-\x7f]+/g, ''));
+  if (cleaned) {
+    if (!hasNonAsciiLetterOrDigit) return cleaned;
+    const suffix = fnv1aHex32(trimmed.normalize('NFC')).slice(0, 6);
+    const maxBase = Math.max(1, MAX_DOC_SLUG_LEN - suffix.length - 1);
+    const base = cleaned.slice(0, maxBase).replace(/-+$/g, '') || 'doc';
+    return `${base}-${suffix}`;
+  }
   if (/[\p{L}\p{N}]/u.test(trimmed)) {
     return `doc-${fnv1aHex32(trimmed.normalize('NFC'))}`;
   }
@@ -161,10 +170,10 @@ export function extractDocOutline(content: string): RoomDocOutlineItem[] {
 export function truncateTextToByteBudget(
   text: string,
   maxBytes: number,
-): { text: string; truncated: boolean; linesKept: number } {
-  if (!text) return { text: '', truncated: false, linesKept: 0 };
+): { text: string; truncated: boolean; linesKept: number; partialLine: boolean } {
+  if (!text) return { text: '', truncated: false, linesKept: 0, partialLine: false };
   if (utf8ByteLength(text) <= maxBytes) {
-    return { text, truncated: false, linesKept: text.split('\n').length };
+    return { text, truncated: false, linesKept: text.split('\n').length, partialLine: false };
   }
   const lines = text.split('\n');
   const kept: string[] = [];
@@ -179,8 +188,10 @@ export function truncateTextToByteBudget(
       usedBytes += sepBytes + lineBytes;
       continue;
     }
+    let partialLine = false;
     if (kept.length === 0) {
       // Single line exceeds maxBytes: binary-search by code point safely.
+      partialLine = true;
       const chars = Array.from(line);
       let lo = 0;
       let hi = chars.length;
@@ -191,10 +202,10 @@ export function truncateTextToByteBudget(
       }
       kept.push(chars.slice(0, lo).join(''));
     }
-    return { text: kept.join('\n'), truncated: true, linesKept: kept.length };
+    return { text: kept.join('\n'), truncated: true, linesKept: kept.length, partialLine };
   }
 
-  return { text: kept.join('\n'), truncated: false, linesKept: kept.length };
+  return { text: kept.join('\n'), truncated: false, linesKept: kept.length, partialLine: false };
 }
 
 export interface DocLineSlice {
@@ -203,6 +214,8 @@ export interface DocLineSlice {
   endLine: number;
   totalLines: number;
   truncated: boolean;
+  /** True when even a single requested line exceeded the byte budget and was cut mid-line. */
+  partialLine?: boolean;
 }
 
 /** Read a 1-based inclusive line slice from a document, optionally capped to `maxBytes`. */
@@ -233,6 +246,7 @@ export function sliceDocLines(
         endLine: Math.min(end, start + Math.max(1, capped.linesKept) - 1),
         totalLines,
         truncated: true,
+        ...(capped.partialLine ? { partialLine: true } : {}),
       };
     }
   }

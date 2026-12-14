@@ -25,6 +25,14 @@ describe('shared doc helpers', () => {
     expect(zhSlug).toMatch(/^doc-[0-9a-f]{8}$/);
     expect(normalizeDocSlug('接口契约')).toBe(zhSlug);
     expect(normalizeDocSlug('架构设计')).not.toBe(zhSlug);
+
+    // Mixed-script titles keep their ASCII base plus a deterministic hash so they never collide
+    const mixA = normalizeDocSlug('接口 v2');
+    const mixB = normalizeDocSlug('设计 v2');
+    expect(mixA).toMatch(/^v2-[0-9a-f]{6}$/);
+    expect(mixB).toMatch(/^v2-[0-9a-f]{6}$/);
+    expect(mixA).not.toBe(mixB);
+    expect(normalizeDocSlug('接口 v2')).toBe(mixA);
   });
 
   it('extracts Markdown outline ranges in O(n) without catastrophic backtracking on long whitespace lines', () => {
@@ -90,11 +98,17 @@ describe('shared doc helpers', () => {
       truncated: true,
     });
 
-    // Multi-byte UTF-8 single-line truncation never splits characters
+    // Multi-byte UTF-8 single-line truncation never splits characters and flags partialLine
     const zh = truncateTextToByteBudget('你好世界测试', 7);
     expect(zh.truncated).toBe(true);
+    expect(zh.partialLine).toBe(true);
     expect(zh.text).toBe('你好');
     expect(utf8ByteLength(zh.text)).toBeLessThanOrEqual(7);
+
+    const partialSlice = sliceDocLines('x'.repeat(100), 1, 1, 20);
+    expect(partialSlice.truncated).toBe(true);
+    expect(partialSlice.partialLine).toBe(true);
+    expect(partialSlice.content).toHaveLength(20);
   });
 
   it('applies unique search/replace and rejects missing or ambiguous matches', () => {
