@@ -60,7 +60,7 @@ export const Bubble = memo(function Bubble({
   if (message.type === 'sys') {
     const cursor: HighlightCursor = { next: 0, active: activeLocalHitIndex };
     return (
-      <div className="mx-auto max-w-[min(620px,92%)] rounded-full border border-border-faint bg-surface px-3 py-1.5 text-center text-[11px] font-semibold text-ink-soft shadow-sm">
+      <div data-msg-id={message.id} className="mx-auto max-w-[min(620px,92%)] rounded-full border border-border-faint bg-surface px-3 py-1.5 text-center text-[11px] font-semibold text-ink-soft shadow-sm">
         {renderHighlightedPlain(systemEventLabel(message), highlightQuery, 'sys', cursor)}
       </div>
     );
@@ -73,7 +73,7 @@ export const Bubble = memo(function Bubble({
     : 'bg-surface-sunken text-ink rounded-bl-[4px] rounded-br-[14px]';
   const ambiguous = ambiguousNames?.has(message.name);
   return (
-    <div className={`flex gap-2 ${bubbleMaxWidthClass(widthMode)} ${row}`}>
+    <div data-msg-id={message.id} className={`flex gap-2 ${bubbleMaxWidthClass(widthMode)} ${row}`}>
       <Avatar initials={message.initials} color={message.color} size="md" />
       <div className="min-w-0">
         <div className={`text-[9px] text-ink-faint font-medium flex gap-1.5 mb-1 ${meta}`}>

@@ -29,6 +29,20 @@ import {
   type RoomLayoutPrefs,
 } from '../lib/roomLayoutPrefs.js';
 import { dedupeParticipantNames, stepMatchIndex } from '../lib/chatSearch.js';
+import { MessageAlertStack, type MessageAlertItem } from '../components/MessageAlertStack.js';
+import {
+  collectNotifiableMessages,
+  formatNotificationPreview,
+  formatUnreadDocumentTitle,
+  loadNotificationPrefs,
+  playNotificationChime,
+  primeNotificationAudio,
+  restoreTabFavicon,
+  saveNotificationPrefs,
+  shouldFireMessageAlert,
+  updateTabFaviconBadge,
+  type NotificationPrefs,
+} from '../lib/roomNotifications.js';
 import { templateById } from '../lib/templates.js';
 import { ALLOWED_ATTACHMENT_TYPES, MAX_ATTACHMENTS_PER_MESSAGE, deleteRoomBlobs, formatBytes, uploadAttachment } from '../lib/upload.js';
 
@@ -105,6 +119,15 @@ export function Room() {
   const [activeHitIndex, setActiveHitIndex] = useState(0);
   const [searchNavTick, setSearchNavTick] = useState(0);
   const searchInputRef = useRef<HTMLInputElement>(null);
+  const [notifyPrefs, setNotifyPrefs] = useState<NotificationPrefs>(loadNotificationPrefs);
+  const [notifyMenuOpen, setNotifyMenuOpen] = useState(false);
+  const [messageAlerts, setMessageAlerts] = useState<MessageAlertItem[]>([]);
+  const [tabUnreadCount, setTabUnreadCount] = useState(0);
+  const seenMessageIdsRef = useRef<Set<number>>(new Set());
+  const alertBaselineCodeRef = useRef<string | null>(null);
+  const lastChimeAtRef = useRef(0);
+  const alertTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
+  const baseTitleRef = useRef<string>(typeof document !== 'undefined' ? document.title : 'Agent Room');
 
   // Auto-grow the textarea: shrink to min, then expand to scrollHeight up to max.
   // Runs after every value change (typed, pasted, Draft injected, voice transcript).
@@ -476,6 +499,24 @@ export function Room() {
     });
   }, []);
 
+  const dismissAlert = useCallback((id: string) => {
+    const timer = alertTimersRef.current.get(id);
+    if (timer) {
+      clearTimeout(timer);
+      alertTimersRef.current.delete(id);
+    }
+    setMessageAlerts(prev => prev.filter(item => item.id !== id));
+  }, []);
+
+  const updateNotifyPrefs = useCallback((patch: Partial<NotificationPrefs>) => {
+    primeNotificationAudio();
+    setNotifyPrefs(prev => {
+      const next = { ...prev, ...patch };
+      saveNotificationPrefs(next);
+      return next;
+    });
+  }, []);
+
   async function handleLeaveRoom() {
     if (!room || !self || room.createdBy === self.name || leavingRef.current) return;
     if (!confirm('Leave this room? You will be removed from the participant list.')) return;
@@ -588,6 +629,119 @@ export function Room() {
     setActiveHitIndex(curr => stepMatchIndex(curr, searchHitCount, delta));
     setSearchNavTick(t => t + 1);
   }
+
+  // Unlock Web Audio on first user interaction and clear unread badge on return.
+  useEffect(() => {
+    const clearTabUnread = () => {
+      if (!document.hidden) setTabUnreadCount(0);
+    };
+    const onGesture = () => primeNotificationAudio();
+    window.addEventListener('focus', clearTabUnread);
+    document.addEventListener('visibilitychange', clearTabUnread);
+    window.addEventListener('pointerdown', onGesture, { passive: true, once: true });
+    window.addEventListener('keydown', onGesture, { passive: true, once: true });
+    return () => {
+      window.removeEventListener('focus', clearTabUnread);
+      document.removeEventListener('visibilitychange', clearTabUnread);
+      window.removeEventListener('pointerdown', onGesture);
+      window.removeEventListener('keydown', onGesture);
+    };
+  }, []);
+
+  // Only update document.title while there are unreads, and never write room
+  // topics into document.title (analytics captures page_title).
+  useEffect(() => {
+    document.title = formatUnreadDocumentTitle(tabUnreadCount, baseTitleRef.current);
+    updateTabFaviconBadge(tabUnreadCount);
+  }, [tabUnreadCount]);
+
+  // Reset alert baseline and pending popups when navigating between rooms.
+  useEffect(() => {
+    seenMessageIdsRef.current.clear();
+    alertBaselineCodeRef.current = null;
+    setTabUnreadCount(0);
+    setMessageAlerts([]);
+    for (const timer of alertTimersRef.current.values()) clearTimeout(timer);
+    alertTimersRef.current.clear();
+  }, [code]);
+
+  useEffect(() => () => {
+    document.title = baseTitleRef.current;
+    restoreTabFavicon();
+    for (const timer of alertTimersRef.current.values()) clearTimeout(timer);
+    alertTimersRef.current.clear();
+  }, []);
+
+  // Trigger background tab unread badge and opt-in sound/popups when away.
+  useEffect(() => {
+    if (!room || !self || room.code !== code || messages.length === 0) return;
+    if (alertBaselineCodeRef.current !== code) {
+      // Seed baseline on initial load for this room so history never alerts.
+      seenMessageIdsRef.current = new Set(messages.map(m => m.id));
+      alertBaselineCodeRef.current = code;
+      return;
+    }
+    const incoming = collectNotifiableMessages(messages, seenMessageIdsRef.current, self.name);
+    for (const m of messages) seenMessageIdsRef.current.add(m.id);
+    if (incoming.length === 0) return;
+
+    const tabHidden = document.hidden;
+    const windowFocused = document.hasFocus();
+    if (tabHidden || !windowFocused) {
+      setTabUnreadCount(c => c + incoming.length);
+    }
+
+    if (!shouldFireMessageAlert({ tabHidden, windowFocused, stickToBottom: stickToBottomRef.current })) {
+      return;
+    }
+
+    if (notifyPrefs.sound) {
+      const ts = Date.now();
+      if (ts - lastChimeAtRef.current >= 1500) {
+        lastChimeAtRef.current = ts;
+        playNotificationChime();
+      }
+    }
+
+    if (notifyPrefs.toast) {
+      const additions: MessageAlertItem[] = incoming.slice(-3).map(m => ({
+        id: `${m.id}-${Math.random().toString(36).slice(2, 6)}`,
+        messageId: m.id,
+        senderName: m.name,
+        senderRole: m.role || undefined,
+        initials: m.initials,
+        color: m.color,
+        preview: formatNotificationPreview(m.text),
+      }));
+      setMessageAlerts(prev => [...prev, ...additions].slice(-3));
+      for (const item of additions) {
+        const timer = setTimeout(() => {
+          alertTimersRef.current.delete(item.id);
+          setMessageAlerts(prev => prev.filter(a => a.id !== item.id));
+        }, 4500);
+        alertTimersRef.current.set(item.id, timer);
+      }
+    }
+  }, [code, messages, room, self, notifyPrefs.sound, notifyPrefs.toast]);
+
+  const scrollToMessageById = useCallback((messageId: number) => {
+    setMobilePanel('chat');
+    requestAnimationFrame(() => {
+      const target = feedRef.current?.querySelector<HTMLElement>(`[data-msg-id="${messageId}"]`);
+      if (target) {
+        stickToBottomRef.current = false;
+        const calm = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+        target.scrollIntoView({ behavior: calm ? 'auto' : 'smooth', block: 'center' });
+        return;
+      }
+      const el = feedRef.current;
+      if (!el) return;
+      stickToBottomRef.current = true;
+      const calm = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+      el.scrollTo({ top: el.scrollHeight, behavior: calm ? 'auto' : 'smooth' });
+      setUnseenCount(0);
+    });
+  }, []);
 
   function jumpToLatest() {
     const el = feedRef.current;
@@ -1018,6 +1172,14 @@ export function Room() {
           </button>
         </div>
       )}
+      <MessageAlertStack
+        alerts={messageAlerts}
+        onDismiss={dismissAlert}
+        onSelect={(id, messageId) => {
+          dismissAlert(id);
+          scrollToMessageById(messageId);
+        }}
+      />
       <div className="w-full max-w-[min(100%,1600px)] min-w-0 h-full flex flex-col bg-surface border-0 sm:border border-border rounded-none sm:rounded-xl shadow-none sm:shadow-card overflow-hidden">
         <header className="px-3.5 py-2.5 sm:px-4 sm:py-3 border-b border-border-faint flex justify-between items-center bg-surface shrink-0">
           <div className="min-w-0 flex items-center gap-2.5 sm:gap-3">
@@ -1092,6 +1254,59 @@ export function Room() {
               reportBusy={reportBusy}
               onExportReport={messages.length > 0 ? handleExportReport : undefined}
             />
+            <div className="relative">
+              <button
+                type="button"
+                onClick={() => { primeNotificationAudio(); setNotifyMenuOpen(o => !o); }}
+                aria-expanded={notifyMenuOpen}
+                aria-label="Notification settings"
+                className="inline-flex items-center gap-1.5 rounded-md border border-border-faint bg-surface-softer px-2 py-1.5 sm:py-1 text-[11px] sm:text-[10px] font-semibold text-ink-muted hover:text-ink transition"
+              >
+                <span aria-hidden="true">{notifyPrefs.sound || notifyPrefs.toast ? '🔔' : '🔕'}</span>
+                <span className="hidden sm:inline">Alerts</span>
+                <span className={`h-1.5 w-1.5 rounded-full ${notifyPrefs.sound || notifyPrefs.toast ? 'bg-emerald-500' : 'bg-ink-faint'}`} />
+              </button>
+              {notifyMenuOpen && (
+                <div className="absolute right-0 mt-1.5 z-30 w-52 rounded-xl border border-border bg-surface p-2.5 shadow-lg text-xs">
+                  <div className="mb-2 flex items-center justify-between">
+                    <span className="font-semibold text-ink">Message alerts</span>
+                    <button
+                      type="button"
+                      onClick={() => setNotifyMenuOpen(false)}
+                      className="text-ink-faint hover:text-ink"
+                      aria-label="Close notification settings"
+                    >
+                      ×
+                    </button>
+                  </div>
+                  <label className="flex items-center justify-between py-1 text-[11px] text-ink-muted cursor-pointer">
+                    <span>Popup banners</span>
+                    <input
+                      type="checkbox"
+                      checked={notifyPrefs.toast}
+                      onChange={e => updateNotifyPrefs({ toast: e.target.checked })}
+                      className="accent-accent"
+                    />
+                  </label>
+                  <label className="flex items-center justify-between py-1 text-[11px] text-ink-muted cursor-pointer">
+                    <span>Sound chime</span>
+                    <input
+                      type="checkbox"
+                      checked={notifyPrefs.sound}
+                      onChange={e => updateNotifyPrefs({ sound: e.target.checked })}
+                      className="accent-accent"
+                    />
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => { primeNotificationAudio(); playNotificationChime(); }}
+                    className="mt-2 w-full rounded-md border border-border-faint bg-surface-softer py-1 text-[11px] font-medium text-ink-muted hover:text-ink"
+                  >
+                    Test chime
+                  </button>
+                </div>
+              )}
+            </div>
             <button
               onClick={() => copyText(joinUrl, 'Invite link copied')}
               className="text-[11px] sm:text-[10px] font-semibold text-accent bg-accent-tint px-2.5 py-1.5 sm:px-2 sm:py-1 rounded-md hover:bg-accent/20 active:scale-95 transition"
