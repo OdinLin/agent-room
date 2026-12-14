@@ -535,41 +535,85 @@ async function execDocCas(
   return res === 1;
 }
 
+function isValidDocSummary(value: unknown): value is RoomDocSummary {
+  if (!value || typeof value !== 'object') return false;
+  const v = value as Record<string, unknown>;
+  return (
+    typeof v.slug === 'string' && v.slug.length > 0
+    && typeof v.title === 'string'
+    && (v.status === 'active' || v.status === 'frozen' || v.status === 'archived')
+    && typeof v.rev === 'number' && Number.isFinite(v.rev)
+    && typeof v.createdBy === 'string'
+    && typeof v.createdAt === 'number' && Number.isFinite(v.createdAt)
+    && typeof v.updatedBy === 'string'
+    && (v.updatedClient === 'web' || v.updatedClient === 'cc')
+    && typeof v.updatedAt === 'number' && Number.isFinite(v.updatedAt)
+    && typeof v.lineCount === 'number' && Number.isFinite(v.lineCount)
+    && typeof v.byteLength === 'number' && Number.isFinite(v.byteLength)
+  );
+}
+
 /**
  * List document metadata in a room (never returns body content).
- * Reads the compact per-room metadata hash (`HVALS`) in one call instead of
- * fetching every full document body; falls back cleanly to legacy index keys
- * if a room was written before `room-docs-meta` existed.
+ * Reads the per-room metadata hash (`HVALS`) alongside `SCARD(index)` in one
+ * pipeline. When the hash is empty or partially populated (e.g. legacy rooms
+ * or rolling deploys where an older writer updated a doc without `HSET`),
+ * reads only the missing slugs from the index set, merges them, and backfills
+ * the metadata hash so subsequent reads hit the fast path.
  */
 export async function listRoomDocs(
   client: UpstashClient,
   code: string,
   opts?: { includeArchived?: boolean },
 ): Promise<RoomDocSummary[]> {
-  await getRoom(client, code);
-  const metaValues = await client.command<string[] | null>(['HVALS', docMetaKey(code)]);
-  const docs: RoomDocSummary[] = [];
+  const room = await getRoom(client, code);
+  const [metaValues, rawIndexCount] = await client.pipeline<unknown>([
+    ['HVALS', docMetaKey(code)],
+    ['SCARD', docIndexKey(code)],
+  ]);
+  const indexCount = Number(rawIndexCount ?? 0);
+  const bySlug = new Map<string, RoomDocSummary>();
 
-  if (Array.isArray(metaValues) && metaValues.length > 0) {
+  if (Array.isArray(metaValues)) {
     for (const raw of metaValues) {
+      if (typeof raw !== 'string') continue;
       try {
-        const summary = JSON.parse(raw) as RoomDocSummary;
-        if (!opts?.includeArchived && summary.status === 'archived') continue;
-        docs.push(summary);
-      } catch { /* skip malformed entry */ }
-    }
-  } else {
-    const slugs = await client.command<string[] | null>(['SMEMBERS', docIndexKey(code)]);
-    if (!Array.isArray(slugs) || slugs.length === 0) return [];
-    const raws = await client.pipeline<string | null>(slugs.map(s => ['GET', docKey(code, s)]));
-    for (const raw of raws) {
-      const parsed = parseStoredDoc(raw);
-      if (!parsed) continue;
-      if (!opts?.includeArchived && parsed.status === 'archived') continue;
-      docs.push(toDocSummary(parsed));
+        const parsed: unknown = JSON.parse(raw);
+        if (isValidDocSummary(parsed)) {
+          bySlug.set(parsed.slug, parsed);
+        }
+      } catch { /* skip malformed entry; backfilled below if present in index */ }
     }
   }
 
+  if (indexCount > 0 && bySlug.size < indexCount) {
+    const slugs = await client.command<string[] | null>(['SMEMBERS', docIndexKey(code)]);
+    const missing = Array.isArray(slugs) ? slugs.filter(s => !bySlug.has(s)) : [];
+    if (missing.length > 0) {
+      const raws = await client.pipeline<string | null>(missing.map(s => ['GET', docKey(code, s)]));
+      const backfillArgs: string[] = [];
+      for (const raw of raws) {
+        const parsed = parseStoredDoc(raw);
+        if (!parsed) continue;
+        const summary = toDocSummary(parsed);
+        bySlug.set(summary.slug, summary);
+        backfillArgs.push(summary.slug, JSON.stringify(summary));
+      }
+      if (backfillArgs.length > 0) {
+        // Best-effort backfill so subsequent listRoomDocs calls stay metadata-only.
+        await client.pipeline([
+          ['HSET', docMetaKey(code), ...backfillArgs],
+          ['EXPIREAT', docMetaKey(code), String(roomExpireAtSeconds(room))],
+        ]).catch(() => {});
+      }
+    }
+  }
+
+  const docs: RoomDocSummary[] = [];
+  for (const summary of bySlug.values()) {
+    if (!opts?.includeArchived && summary.status === 'archived') continue;
+    docs.push(summary);
+  }
   docs.sort((a, b) => (b.updatedAt - a.updatedAt) || a.slug.localeCompare(b.slug));
   return docs;
 }
@@ -956,10 +1000,10 @@ export async function setRoomDocStatus(
   rawSlug: string,
   targetStatus: RoomDocStatus,
   actor: DocActor,
-  opts?: { hostVerified?: boolean; now?: number },
+  opts?: { hostVerified?: boolean; now?: number; room?: Room },
 ): Promise<{ doc: RoomDocSummary; changed: boolean }> {
   const slug = parseSlugOrThrow(rawSlug);
-  const room = await getRoom(client, code);
+  const room = opts?.room ?? await getRoom(client, code);
   if (room.status === 'ended') throw new RoomClosedError(code);
   if (!opts?.hostVerified && actor.name !== room.createdBy) {
     throw new NotHostError(actor.name, room.createdBy, 'change document status');
@@ -1012,10 +1056,10 @@ export async function deleteRoomDoc(
   code: string,
   rawSlug: string,
   actor: DocActor,
-  opts?: { hostVerified?: boolean },
+  opts?: { hostVerified?: boolean; room?: Room },
 ): Promise<{ slug: string; deleted: true }> {
   const slug = parseSlugOrThrow(rawSlug);
-  const room = await getRoom(client, code);
+  const room = opts?.room ?? await getRoom(client, code);
   if (room.status === 'ended') throw new RoomClosedError(code);
   if (!opts?.hostVerified && actor.name !== room.createdBy) {
     throw new NotHostError(actor.name, room.createdBy, 'permanently delete documents');

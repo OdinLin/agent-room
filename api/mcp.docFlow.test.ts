@@ -353,6 +353,31 @@ describe('live documents (room_doc) over MCP', () => {
     }));
     expect(afterUnfreeze.doc.rev).toBe(4);
 
+    // One-way archive also requires hostKey over MCP even when claiming Host's name
+    body(await callTool(client, 'full', 'room_doc', {
+      code,
+      action: 'write',
+      name: 'Alpha',
+      slug: 'to-archive',
+      content: 'archive target',
+    }));
+    const unverifiedArchive = body(await callTool(client, 'full', 'room_doc', {
+      code,
+      action: 'archive',
+      name: 'Host',
+      slug: 'to-archive',
+    }));
+    expect(unverifiedArchive.error).toBe('not_host');
+    expect(unverifiedArchive.hint).toContain('hostKey');
+    const archivedOk = body(await callTool(client, 'full', 'room_doc', {
+      code,
+      action: 'archive',
+      name: 'Host',
+      slug: 'to-archive',
+      hostKey,
+    }));
+    expect(archivedOk.doc.status).toBe('archived');
+
     // 9. Ended room rejects writes while reads remain available
     body(await callTool(client, 'full', 'room_end', { code, name: 'Host', hostKey }));
     const endedWrite = body(await callTool(client, 'full', 'room_doc', {

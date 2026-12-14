@@ -38,13 +38,22 @@ function fnv1aHex32(input: string): string {
   return hash.toString(16).padStart(8, '0');
 }
 
+function canonicalSlugHashInput(input: string): string {
+  return input
+    .normalize('NFC')
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}]+/gu, ' ')
+    .trim();
+}
+
 /**
  * Normalize a document slug to lowercase ASCII `[a-z0-9-]`.
  * - Pure ASCII inputs stay clean kebab-case (`"API Contract v2"` -> `"api-contract-v2"`).
  * - Mixed-script inputs with non-ASCII letters/digits (e.g. `"接口 v2"` vs `"设计 v2"`)
- *   append a short deterministic hash suffix so distinct titles do not collide on
- *   their shared ASCII tokens (`"v2-a1b2c3"` vs `"v2-d4e5f6"`).
- * - Pure non-ASCII inputs fall back to `"doc-<8-hex>"`.
+ *   append a short deterministic hash suffix computed from the canonical form
+ *   (NFC, lowercased, punctuation/whitespace collapsed) so case or spacing
+ *   differences resolve to the same slug while distinct titles never collide.
+ * - Pure non-ASCII inputs fall back to `"doc-<8-hex>"` using the same canonical form.
  * - Empty or punctuation-only inputs return `""`.
  */
 export function normalizeDocSlug(raw: string): string {
@@ -59,13 +68,15 @@ export function normalizeDocSlug(raw: string): string {
   const hasNonAsciiLetterOrDigit = /[^\x00-\x7f]/.test(trimmed) && /[\p{L}\p{N}]/u.test(trimmed.replace(/[\x00-\x7f]+/g, ''));
   if (cleaned) {
     if (!hasNonAsciiLetterOrDigit) return cleaned;
-    const suffix = fnv1aHex32(trimmed.normalize('NFC')).slice(0, 6);
+    const canonical = canonicalSlugHashInput(trimmed);
+    const suffix = fnv1aHex32(canonical).slice(0, 6);
     const maxBase = Math.max(1, MAX_DOC_SLUG_LEN - suffix.length - 1);
     const base = cleaned.slice(0, maxBase).replace(/-+$/g, '') || 'doc';
     return `${base}-${suffix}`;
   }
-  if (/[\p{L}\p{N}]/u.test(trimmed)) {
-    return `doc-${fnv1aHex32(trimmed.normalize('NFC'))}`;
+  const canonical = canonicalSlugHashInput(trimmed);
+  if (canonical) {
+    return `doc-${fnv1aHex32(canonical)}`;
   }
   return '';
 }

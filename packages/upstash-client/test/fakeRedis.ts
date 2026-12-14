@@ -184,6 +184,7 @@ function run(fake: FakeRedis, cmd: unknown[]): unknown {
     }
     case 'SREM': { const s = store.get(key); if (s instanceof Set) cmd.slice(2).forEach(v => s.delete(String(v))); return 1; }
     case 'SMEMBERS': { const s = store.get(key); return s instanceof Set ? [...s] : []; }
+    case 'SCARD': { const s = store.get(key); return s instanceof Set ? s.size : 0; }
     case 'HSET': {
       const m = store.get(key) instanceof Map ? store.get(key) as Map<string, string> : new Map<string, string>();
       let added = 0;

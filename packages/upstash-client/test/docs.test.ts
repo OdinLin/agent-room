@@ -32,6 +32,10 @@ import {
   DocRevisionNotFoundError,
   deleteRoomDoc,
   diffRoomDocRevisions,
+  docActiveKey,
+  docIndexKey,
+  docKey,
+  docMetaKey,
   getRoomDocOutline,
   listRoomDocHistory,
   listRoomDocs,
@@ -547,5 +551,70 @@ describe('upstash-client live docs', () => {
     expect([pA.doc.rev, pB.doc.rev].sort()).toEqual([4, 5]);
     const finalDoc = await readRoomDocSlice(client, room.code, 'race');
     expect(finalDoc.content).toBe('Section A: new\nSection B: new\n');
+  });
+
+  it('merges and backfills legacy docs when room-docs-meta hash is partially populated or malformed', async () => {
+    const room = await setupRoom('DOC-LEG-001');
+
+    // Seed two legacy docs written before room-docs-meta existed (no meta hash at all).
+    const legacyA = {
+      slug: 'legacy-a',
+      title: 'Legacy A',
+      status: 'active',
+      rev: 1,
+      createdBy: 'Alpha',
+      createdAt: 1000,
+      updatedBy: 'Alpha',
+      updatedClient: 'cc',
+      updatedAt: 1000,
+      lineCount: 1,
+      byteLength: 8,
+      content: 'legacy a',
+    };
+    const legacyB = {
+      slug: 'legacy-b',
+      title: 'Legacy B',
+      status: 'active',
+      rev: 2,
+      createdBy: 'Beta',
+      createdAt: 2000,
+      updatedBy: 'Beta',
+      updatedClient: 'cc',
+      updatedAt: 2000,
+      lineCount: 1,
+      byteLength: 8,
+      content: 'legacy b',
+    };
+    fake.store.set(docIndexKey(room.code), new Set(['legacy-a', 'legacy-b']));
+    fake.store.set(docActiveKey(room.code), new Set(['legacy-a', 'legacy-b']));
+    fake.store.set(docKey(room.code, 'legacy-a'), JSON.stringify(legacyA));
+    fake.store.set(docKey(room.code, 'legacy-b'), JSON.stringify(legacyB));
+
+    // Write one new doc -> meta hash now holds only 'new-c', while index holds 3 docs.
+    await writeRoomDoc(client, room.code, {
+      slug: 'new-c',
+      title: 'New C',
+      content: 'fresh doc',
+      actor: { name: 'Alpha', client: 'cc' },
+      now: 3000,
+    });
+
+    // Listing must return ALL three docs (not hide legacy-a/legacy-b) and backfill the meta hash.
+    const listed = await listRoomDocs(client, room.code);
+    expect(listed.map(d => d.slug)).toEqual(['new-c', 'legacy-b', 'legacy-a']);
+
+    // Next list hits the pure HVALS fast path with zero GET room-doc:* calls.
+    const logAfterBackfill = fake.log.length;
+    const listedAgain = await listRoomDocs(client, room.code);
+    expect(listedAgain.map(d => d.slug)).toEqual(['new-c', 'legacy-b', 'legacy-a']);
+    const fastPathCmds = fake.log.slice(logAfterBackfill);
+    expect(fastPathCmds.some(c => c[0] === 'HVALS')).toBe(true);
+    expect(fastPathCmds.some(c => c[0] === 'GET' && String(c[1]).startsWith('room-doc:'))).toBe(false);
+
+    // Malformed entry in meta hash is ignored and healed from doc storage.
+    const metaMap = fake.store.get(docMetaKey(room.code)) as Map<string, string>;
+    metaMap.set('legacy-a', JSON.stringify({ broken: true }));
+    const healed = await listRoomDocs(client, room.code);
+    expect(healed.map(d => d.slug)).toEqual(['new-c', 'legacy-b', 'legacy-a']);
   });
 });
