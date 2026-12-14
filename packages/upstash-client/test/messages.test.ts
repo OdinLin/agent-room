@@ -28,13 +28,16 @@ describe('appendMessage', () => {
       // Second call: pipeline (RPUSH+INCR+LTRIM+EXPIREAT×2)
       .mockResolvedValueOnce(mockResp([
         { result: 1 }, { result: 1 }, { result: 'OK' }, { result: 1 }, { result: 1 },
-      ]));
+      ]))
+      // Third+ call: best-effort touchSenderPresence CAS (GET + SET)
+      .mockResolvedValueOnce(mockResp({ result: JSON.stringify(APPROVED_ROOM) }))
+      .mockResolvedValueOnce(mockResp({ result: 'OK' }));
     vi.stubGlobal('fetch', fetchMock);
 
     const client = createClient(ENV);
     await appendMessage(client, 'ABC-DEF-GHJ', MSG);
 
-    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock.mock.calls.length).toBeGreaterThanOrEqual(2);
     const [, init] = fetchMock.mock.calls[1]!; // pipeline call
     const cmds = JSON.parse((init as any).body);
     expect(cmds).toHaveLength(5);
@@ -108,6 +111,31 @@ describe('appendMessage', () => {
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue(mockResp({ result: JSON.stringify(ended) })));
     const client = createClient(ENV);
     await expect(appendMessage(client, 'ABC-DEF-GHJ', MSG)).rejects.toBeInstanceOf(RoomClosedError);
+  });
+
+  it('refreshes the sender lastSeenAt without failing if the presence write errors', async () => {
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(mockResp({ result: JSON.stringify(APPROVED_ROOM) }))
+      .mockResolvedValueOnce(mockResp([{ result: 1 }, { result: 1 }, { result: 'OK' }, { result: 1 }, { result: 1 }]))
+      .mockResolvedValueOnce(mockResp({ result: JSON.stringify(APPROVED_ROOM) }))
+      .mockResolvedValueOnce(mockResp({ result: 'OK' }));
+    vi.stubGlobal('fetch', fetchMock);
+
+    const client = createClient(ENV);
+    await appendMessage(client, 'ABC-DEF-GHJ', { ...MSG, time: 5000 });
+
+    const presenceSetBody = JSON.parse((fetchMock.mock.calls[3]![1] as { body: string }).body);
+    expect(presenceSetBody[0]).toBe('SET');
+    const updatedRoom = JSON.parse(presenceSetBody[2]) as Room;
+    expect(updatedRoom.participants[0]!.lastSeenAt).toBeGreaterThanOrEqual(5000);
+
+    // A failure during presence refresh must never fail the already-stored send.
+    const failingPresenceFetch = vi.fn()
+      .mockResolvedValueOnce(mockResp({ result: JSON.stringify(APPROVED_ROOM) }))
+      .mockResolvedValueOnce(mockResp([{ result: 1 }, { result: 1 }, { result: 'OK' }, { result: 1 }, { result: 1 }]))
+      .mockRejectedValueOnce(new Error('transient redis hiccup'));
+    vi.stubGlobal('fetch', failingPresenceFetch);
+    await expect(appendMessage(client, 'ABC-DEF-GHJ', MSG)).resolves.toMatchObject({ appended: true });
   });
 });
 

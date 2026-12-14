@@ -1,7 +1,7 @@
 import type { Message, MessageMetadata, RoleInTurn, InvocationType, Room, TaskBoard } from '@agent-room/shared';
 import { MAX_MESSAGES_PER_ROOM, ROOM_TTL_SECONDS, normalizeReplyMode, recordTaskNotificationPublished, sessionStartedAt } from '@agent-room/shared';
 import type { UpstashClient } from './client.js';
-import { findSpeaker, MutedError, NotInRoomError, NotYourTurnError, RoomClosedError, getRoom } from './rooms.js';
+import { casRoom, findSpeaker, MutedError, NotInRoomError, NotYourTurnError, RoomClosedError, getRoom } from './rooms.js';
 import type { TurnSpokenEntry } from './turnState.js';
 import {
   advanceOnTimeout,
@@ -121,6 +121,7 @@ export async function appendMessage(
     };
     const enriched: Message = { ...message, metadata };
     await rpushMessage(client, code, enriched, room.createdAt);
+    await touchSenderPresence(client, code, enriched);
     return { appended: true, metadata };
   }
 
@@ -301,11 +302,41 @@ export async function appendMessage(
   };
   const enriched: Message = { ...message, metadata };
   await rpushMessage(client, code, enriched, room.createdAt);
+  await touchSenderPresence(client, code, enriched);
   return {
     appended: true,
     metadata,
     ...(decision.leadSkipped ? { leadSkipped: decision.leadSkipped } : {}),
   };
+}
+
+// A sender is demonstrably active at the moment they post. Webhook- or
+// event-driven agents do not hold a continuous room_listen lease, so presence
+// otherwise only moved on room_join / room_listen and an actively posting agent
+// could still appear Stale/Disconnected in the People rail. Best-effort so a
+// CAS conflict can never turn an already-stored message into a send failure.
+async function touchSenderPresence(
+  client: UpstashClient,
+  code: string,
+  message: Message,
+): Promise<void> {
+  try {
+    const seenAt = Math.max(Date.now(), message.time || 0);
+    await casRoom(client, code, (current) => {
+      const idx = current.participants.findIndex(
+        p => p.name === message.name && p.client === message.client,
+      );
+      if (idx === -1) return current;
+      const target = current.participants[idx]!;
+      const nextSeen = Math.max(target.lastSeenAt ?? 0, seenAt);
+      if (nextSeen === target.lastSeenAt) return current;
+      const participants = current.participants.slice();
+      participants[idx] = { ...target, lastSeenAt: nextSeen };
+      return { ...current, participants };
+    });
+  } catch {
+    // Best-effort presence bump only.
+  }
 }
 
 // Internal helper: write a message to the Redis list, pinning TTL to the

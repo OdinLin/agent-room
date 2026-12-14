@@ -72,6 +72,29 @@ describe('room_send', () => {
     expect(stored(code).filter(m => m.text === 'report ready')).toHaveLength(2);
   });
 
+  it('produces ASCII-safe bounded idempotency keys for spaced and Unicode sender names', async () => {
+    const { sendIdempotencyKey } = await import('./_mcpTools.js');
+    const { call, code } = await setup();
+
+    // Simple ASCII names remain readable.
+    expect(sendIdempotencyKey(code, 'Alpha', 'msg-1')).toBe(`send-idem:${code}:alpha:msg-1`);
+
+    // Spaced and non-ASCII names hash deterministically to pure ASCII.
+    const spaced = sendIdempotencyKey(code, 'Claude (2)', 'req.1');
+    const unicode = sendIdempotencyKey(code, '评审助手', 'req.1');
+    expect(spaced).toMatch(/^send-idem:[A-Z0-9-]+:h_[0-9a-f]{16}:req\.1$/);
+    expect(unicode).toMatch(/^send-idem:[A-Z0-9-]+:h_[0-9a-f]{16}:req\.1$/);
+    expect(spaced).not.toBe(unicode);
+
+    // End-to-end deduplication works for a non-ASCII agent name.
+    await call('room_join', { code, name: '评审助手' });
+    const first = await call('room_send', { code, name: '评审助手', text: 'looks good', clientMessageId: 'req.1' });
+    const dup = await call('room_send', { code, name: '评审助手', text: 'looks good', clientMessageId: 'req.1' });
+    expect(first).toMatchObject({ sent: true, appended: true });
+    expect(dup).toMatchObject({ sent: true, appended: false, duplicate: true });
+    expect(stored(code).filter(m => m.text === 'looks good')).toHaveLength(1);
+  });
+
   it('frees the retry key when the send itself was refused', async () => {
     const { call, code } = await setup();
     await call('room_join', { code, name: 'Alpha' });

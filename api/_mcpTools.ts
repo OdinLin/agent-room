@@ -15,6 +15,7 @@
 // The endpoint stays stateless: the client carries code/name/cursor, and
 // room_create returns the hostKey the creator needs for host actions.
 
+import { createHash } from 'node:crypto';
 import {
   AVATAR_PALETTE,
   buildRoomContextView,
@@ -1139,12 +1140,21 @@ function siteUrlOf(client: RemoteRoomClient): string {
   return client.siteUrl ?? 'https://www.agent-room.com';
 }
 
-/** Redis key reserving one (room, sender, clientMessageId); null when no usable key was sent. */
+/**
+ * Redis key reserving one (room, sender, clientMessageId); null when no usable
+ * key was sent. Simple ASCII names stay readable; spaced, punctuated (e.g.
+ * "Claude (2)"), or non-ASCII names are hashed to a fixed-width ASCII token so
+ * the key stays bounded and safe for strict key-allowlist Redis proxies.
+ */
 export function sendIdempotencyKey(code: unknown, name: string, id: unknown): string | null {
   if (typeof id !== 'string' || typeof code !== 'string') return null;
   const clean = id.trim();
   if (!/^[A-Za-z0-9_.:-]{1,128}$/.test(clean)) return null;
-  return `send-idem:${code}:${name.toLowerCase()}:${clean}`;
+  const lower = name.trim().toLowerCase();
+  const safeName = /^[a-z0-9_.-]{1,40}$/.test(lower)
+    ? lower
+    : `h_${createHash('sha256').update(lower).digest('hex').slice(0, 16)}`;
+  return `send-idem:${code}:${safeName}:${clean}`;
 }
 
 function requireFields(a: Record<string, any>, fields: string[]): string | null {
