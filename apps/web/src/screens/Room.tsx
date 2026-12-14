@@ -14,6 +14,7 @@ import { useOwnerReactions } from '../components/taskMotion.js';
 import { pendingThinkingAgents } from '../lib/thinkingIndicator.js';
 import { AgentRoomLogo } from '../components/AgentRoomLogo.js';
 import { AgentJoinNotice } from '../components/AgentJoinNotice.js';
+import { RoomExportMenu } from '../components/RoomExportMenu.js';
 import { colorForName, initialsFor } from '../lib/colors.js';
 import { PRESENCE_STALE_MS, PRESENCE_DISCONNECTED_MS, extractArtifacts, type Message, type MessageAttachment, type Participant, type ReplyMode, type ReplyModeConfig, type SystemEventType } from '@agent-room/shared';
 import { appendSystemMessage, directInvoke, getTurnState, hostSkipCurrent, setMuted, setReplyMode, createClient, createRoomReport, endRoom as endRoomApi, reactivateRoom as reactivateRoomApi, removeParticipant, type TurnState } from '@agent-room/upstash-client';
@@ -842,6 +843,13 @@ export function Room() {
                 </div>
               ))}
             </div>
+            <RoomExportMenu
+              room={room}
+              messages={messages}
+              tasks={taskBoard.board?.tasks ?? NO_TASKS}
+              reportBusy={reportBusy}
+              onExportReport={messages.length > 0 ? handleExportReport : undefined}
+            />
             <button
               onClick={() => copyText(joinUrl, 'Invite link copied')}
               className="text-[11px] sm:text-[10px] font-semibold text-accent bg-accent-tint px-2.5 py-1.5 sm:px-2 sm:py-1 rounded-md hover:bg-accent/20 active:scale-95 transition"
