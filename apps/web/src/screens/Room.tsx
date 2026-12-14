@@ -19,6 +19,16 @@ import { PRESENCE_STALE_MS, PRESENCE_DISCONNECTED_MS, extractArtifacts, type Mes
 import { appendSystemMessage, directInvoke, getTurnState, hostSkipCurrent, setMuted, setReplyMode, createClient, createRoomReport, endRoom as endRoomApi, reactivateRoom as reactivateRoomApi, removeParticipant, type TurnState } from '@agent-room/upstash-client';
 import { ENV } from '../env.js';
 import { copyText } from '../lib/copy.js';
+import { RoomTabBar } from '../components/RoomTabBar.js';
+import { getRoomDraft, setRoomDraft } from '../lib/roomCache.js';
+import {
+  closeOpenTab,
+  loadOpenTabs,
+  loadRecentRooms,
+  recordRecentRoom,
+  upsertOpenTab,
+  type RoomTabItem,
+} from '../lib/roomTabs.js';
 import { templateById } from '../lib/templates.js';
 import { ALLOWED_ATTACHMENT_TYPES, MAX_ATTACHMENTS_PER_MESSAGE, deleteRoomBlobs, formatBytes, uploadAttachment } from '../lib/upload.js';
 
@@ -55,7 +65,9 @@ export function Room() {
     if (!self) navigate(`/j/${code}`, { replace: true });
   }, [self, code, navigate]);
   const { room, messages, error, offline, sendMessage, refreshRoom, forceRefresh } = useRoom(code, self?.name ?? '');
-  const [text, setText] = useState('');
+  const [text, setText] = useState(() => getRoomDraft(code));
+  const [openTabs, setOpenTabs] = useState<RoomTabItem[]>(loadOpenTabs);
+  const [recentRooms, setRecentRooms] = useState<RoomTabItem[]>(loadRecentRooms);
   const [attachments, setAttachments] = useState<MessageAttachment[]>([]);
   const [attachBusy, setAttachBusy] = useState(false);
   const [dragActive, setDragActive] = useState(false);
@@ -91,7 +103,21 @@ export function Room() {
   }
   useEffect(() => {
     autoGrow(textareaRef.current);
-  }, [text]);
+    setRoomDraft(code, text);
+  }, [code, text]);
+
+  // Keep local open tabs and recent rooms synced with this room's metadata.
+  useEffect(() => {
+    if (!room) return;
+    const entry: RoomTabItem = {
+      code: room.code,
+      topic: room.topic,
+      status: room.status === 'ended' ? 'ended' : 'active',
+      lastVisitedAt: Date.now(),
+    };
+    setOpenTabs(prev => upsertOpenTab(entry, prev));
+    setRecentRooms(prev => recordRecentRoom(entry, prev));
+  }, [room?.code, room?.topic, room?.status]);
 
   useEffect(() => {
     const interval = setInterval(() => setNow(Date.now()), 10_000);
@@ -816,6 +842,18 @@ export function Room() {
         </div>
       )}
       <div className="w-full max-w-[min(100%,1600px)] min-w-0 h-full flex flex-col bg-surface border-0 sm:border border-border rounded-none sm:rounded-xl shadow-none sm:shadow-card overflow-hidden">
+        <RoomTabBar
+          activeCode={code}
+          tabs={openTabs}
+          recentRooms={recentRooms}
+          onSwitch={targetCode => navigate(`/r/${targetCode}`)}
+          onCloseTab={targetCode => {
+            const { tabs: nextTabs, nextActiveCode } = closeOpenTab(targetCode, code, openTabs);
+            setOpenTabs(nextTabs);
+            if (nextActiveCode) navigate(`/r/${nextActiveCode}`);
+          }}
+          onCreateNew={() => navigate('/new')}
+        />
         <header className="px-3.5 py-2.5 sm:px-4 sm:py-3 border-b border-border-faint flex justify-between items-center bg-surface shrink-0">
           <div className="min-w-0 flex items-center gap-2.5 sm:gap-3">
             <AgentRoomLogo showWordmark={false} markClassName="h-7 w-7 sm:h-8 sm:w-8" />

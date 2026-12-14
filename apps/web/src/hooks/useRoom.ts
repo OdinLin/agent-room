@@ -17,6 +17,7 @@ import {
   RoomNotFoundError,
 } from '@agent-room/upstash-client';
 import { createOfflineTracker } from '../lib/offlineDebounce.js';
+import { clearRoomSnapshot, getRoomSnapshot, setRoomSnapshot } from '../lib/roomCache.js';
 import { ENV } from '../env.js';
 
 interface UseRoomState {
@@ -28,26 +29,32 @@ interface UseRoomState {
 }
 
 export function useRoom(code: string, selfName: string) {
-  const [state, setState] = useState<UseRoomState>({ room: null, messages: [], error: null, offline: false });
+  const initialSnapshot = getRoomSnapshot(code);
+  const [state, setState] = useState<UseRoomState>(() =>
+    initialSnapshot
+      ? { room: initialSnapshot.room, messages: initialSnapshot.messages, error: null, offline: false }
+      : { room: null, messages: [], error: null, offline: false },
+  );
   // A failed poll used to replace the whole room with a red error that never
   // went away, even though the next poll a second later would have worked.
   // Once the room has loaded, a failure only raises the "reconnecting" banner
   // (after a short streak, see lib/offlineDebounce); the room stays readable
   // and polling carries on. A room that is really gone still shows the error.
-  const loadedRef = useRef(false);
+  const loadedRef = useRef(Boolean(initialSnapshot));
   const offlineRef = useRef(createOfflineTracker());
   const pollFailed = useCallback((e: unknown) => {
+    if (e instanceof RoomNotFoundError) clearRoomSnapshot(code);
     if (loadedRef.current && !(e instanceof RoomNotFoundError)) {
       if (offlineRef.current.fail()) setState(s => (s.offline ? s : { ...s, offline: true }));
       return;
     }
     setState(s => ({ ...s, error: String(e) }));
-  }, []);
+  }, [code]);
   const pollOk = useCallback(() => {
     offlineRef.current.ok();
     setState(s => (s.offline ? { ...s, offline: false } : s));
   }, []);
-  const cursor = useRef(0);
+  const cursor = useRef(initialSnapshot?.cursor ?? 0);
   const clientRef = useRef(createClient(ENV.upstash));
 
   // In-flight guard with TIMEOUT escape hatch. Two failure modes we hit:
@@ -184,10 +191,25 @@ export function useRoom(code: string, selfName: string) {
   }, [code, pollFailed]);
 
   useEffect(() => {
-    cursor.current = 0;
-    loadedRef.current = false;
+    if (!state.room) return;
+    setRoomSnapshot(code, {
+      room: state.room,
+      messages: state.messages,
+      cursor: cursor.current,
+      cachedAt: Date.now(),
+    });
+  }, [code, state.room, state.messages]);
+
+  useEffect(() => {
+    const cached = getRoomSnapshot(code);
+    cursor.current = cached?.cursor ?? 0;
+    loadedRef.current = Boolean(cached);
     offlineRef.current.ok();
-    setState({ room: null, messages: [], error: null, offline: false });
+    setState(
+      cached
+        ? { room: cached.room, messages: cached.messages, error: null, offline: false }
+        : { room: null, messages: [], error: null, offline: false },
+    );
 
     let msgTimer: ReturnType<typeof setInterval> | null = null;
     let roomTimer: ReturnType<typeof setInterval> | null = null;
