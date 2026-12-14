@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import type { Message, Room, Task } from '@agent-room/shared';
+import type { Message, Room, RoomDoc, Task } from '@agent-room/shared';
 import {
   buildCombinedMarkdown,
   buildDiscussionMarkdown,
@@ -7,6 +7,8 @@ import {
   buildRoomArchiveZip,
   buildSanitizedExportJson,
   buildTasksMarkdown,
+  fetchDocSummariesForExport,
+  fetchDocsForExport,
   sanitizeExportSlug,
 } from './roomExport.js';
 
@@ -124,6 +126,59 @@ const sampleTasks: Task[] = [
   },
 ];
 
+const sampleDocs: RoomDoc[] = [
+  {
+    slug: 'api-contract',
+    title: 'API Contract',
+    status: 'active',
+    rev: 3,
+    createdBy: 'Robin',
+    createdAt: Date.parse('2026-12-14T10:10:00Z'),
+    updatedBy: 'Codex',
+    updatedClient: 'cc',
+    updatedAt: Date.parse('2026-12-14T11:30:00Z'),
+    lineCount: 4,
+    byteLength: 56,
+    content: '# API Contract\n\n## Endpoints\nGET /v1/health\n',
+  },
+  {
+    slug: 'release-checklist',
+    title: 'Release Checklist',
+    status: 'frozen',
+    rev: 2,
+    createdBy: 'Robin',
+    createdAt: Date.parse('2026-12-14T10:20:00Z'),
+    updatedBy: 'Robin',
+    updatedClient: 'web',
+    updatedAt: Date.parse('2026-12-14T11:00:00Z'),
+    statusChangedBy: 'Robin',
+    statusChangedAt: Date.parse('2026-12-14T11:10:00Z'),
+    frozenBy: 'Robin',
+    frozenAt: Date.parse('2026-12-14T11:10:00Z'),
+    lineCount: 2,
+    byteLength: 27,
+    content: '# Checklist\n- [x] Ship PR 3',
+  },
+  {
+    slug: 'old-draft',
+    title: 'Old Draft | Superseded',
+    status: 'archived',
+    rev: 1,
+    createdBy: 'Codex',
+    createdAt: Date.parse('2026-12-14T10:05:00Z'),
+    updatedBy: 'Codex',
+    updatedClient: 'cc',
+    updatedAt: Date.parse('2026-12-14T10:05:00Z'),
+    statusChangedBy: 'Robin',
+    statusChangedAt: Date.parse('2026-12-14T10:40:00Z'),
+    archivedBy: 'Robin',
+    archivedAt: Date.parse('2026-12-14T10:40:00Z'),
+    lineCount: 1,
+    byteLength: 21,
+    content: 'Legacy archived notes',
+  },
+];
+
 describe('roomExport', () => {
   it('sanitizes filenames across unsafe path characters', () => {
     expect(sanitizeExportSlug('API Design: v2 / Launch')).toBe('API-Design-v2-Launch');
@@ -195,5 +250,168 @@ describe('roomExport', () => {
     expect(text).toContain('tasks.md');
     expect(text).toContain('room-export.json');
     expect(text).not.toContain('host-secret-hash');
+    expect(text).not.toContain('docs/');
+  });
+
+  it('produces byte-identical ZIP, JSON, and Markdown output when a room has no live docs', () => {
+    const zipWithout = buildRoomArchiveZip({ room: sampleRoom, messages: sampleMessages, tasks: sampleTasks, exportedAt: fixedDate });
+    const zipEmpty = buildRoomArchiveZip({ room: sampleRoom, messages: sampleMessages, tasks: sampleTasks, docs: [], exportedAt: fixedDate });
+    expect(zipEmpty).toEqual(zipWithout);
+
+    const jsonWithout = buildSanitizedExportJson({ room: sampleRoom, messages: sampleMessages, tasks: sampleTasks, exportedAt: fixedDate });
+    const jsonEmpty = buildSanitizedExportJson({ room: sampleRoom, messages: sampleMessages, tasks: sampleTasks, docs: [], exportedAt: fixedDate });
+    expect(jsonEmpty).toBe(jsonWithout);
+    expect(JSON.parse(jsonEmpty).schemaVersion).toBe(1);
+    expect('docs' in JSON.parse(jsonEmpty)).toBe(false);
+
+    const mdWithout = buildCombinedMarkdown({ room: sampleRoom, messages: sampleMessages, tasks: sampleTasks, exportedAt: fixedDate });
+    const mdEmpty = buildCombinedMarkdown({ room: sampleRoom, messages: sampleMessages, tasks: sampleTasks, docs: [], docSummaries: [], exportedAt: fixedDate });
+    expect(mdEmpty).toBe(mdWithout);
+    expect(mdEmpty).not.toContain('## Documents');
+  });
+
+  it('includes active, frozen, and archived docs under docs/<slug>.md, README table, and schema v2 allowlisted JSON', () => {
+    // Attach an extra internal field (e.g. idempotencyLog) to confirm strict allowlist stripping.
+    const docsWithInternal = sampleDocs.map((d, i) => (
+      i === 0 ? { ...d, idempotencyLog: [['secret-idem-key', 3, 'hash']] } as RoomDoc : d
+    ));
+    const endedRoom: Room = { ...sampleRoom, status: 'ended', endedAt: Date.parse('2026-12-14T11:58:00Z') };
+
+    const zip = buildRoomArchiveZip({
+      room: endedRoom,
+      messages: sampleMessages,
+      tasks: sampleTasks,
+      docs: docsWithInternal,
+      exportedAt: fixedDate,
+    });
+    const text = new TextDecoder().decode(zip);
+
+    // Raw Markdown files under docs/ for active, frozen, AND archived docs
+    expect(text).toContain('docs/api-contract.md');
+    expect(text).toContain('docs/release-checklist.md');
+    expect(text).toContain('docs/old-draft.md');
+    expect(text).toContain('# API Contract\n\n## Endpoints\nGET /v1/health\n');
+    expect(text).toContain('Legacy archived notes');
+
+    // README table with title, slug, status, rev, last updated by, last updated at
+    expect(text).toContain('| Title | Slug | Status | Rev | Last Updated By | Last Updated At |');
+    expect(text).toContain('| API Contract | `api-contract` | active | 3 | Codex | 2026-12-14 11:30:00 UTC |');
+    expect(text).toContain('| Release Checklist | `release-checklist` | frozen | 2 | Robin | 2026-12-14 11:00:00 UTC |');
+    expect(text).toContain('| Old Draft \\| Superseded | `old-draft` | archived | 1 | Codex | 2026-12-14 10:05:00 UTC |');
+
+    // JSON schema v2 with allowlisted doc fields + content and no internal fields leaked
+    const rawJson = buildSanitizedExportJson({
+      room: endedRoom,
+      messages: sampleMessages,
+      tasks: sampleTasks,
+      docs: docsWithInternal,
+      exportedAt: fixedDate,
+    });
+    expect(rawJson).not.toContain('secret-idem-key');
+    expect(rawJson).not.toContain('idempotencyLog');
+    const parsed = JSON.parse(rawJson) as { schemaVersion: number; docs: Array<Record<string, unknown>> };
+    expect(parsed.schemaVersion).toBe(2);
+    expect(parsed.docs).toHaveLength(3);
+    expect(parsed.docs[0]).toMatchObject({
+      slug: 'api-contract',
+      title: 'API Contract',
+      status: 'active',
+      rev: 3,
+      updatedBy: 'Codex',
+      content: '# API Contract\n\n## Endpoints\nGET /v1/health\n',
+    });
+    expect(parsed.docs[2]).toMatchObject({
+      slug: 'old-draft',
+      status: 'archived',
+      archivedBy: 'Robin',
+      content: 'Legacy archived notes',
+    });
+
+    // Single-file Markdown lists docs and points to ZIP without inlining full doc content
+    const combinedMd = buildCombinedMarkdown({
+      room: endedRoom,
+      messages: sampleMessages,
+      tasks: sampleTasks,
+      docs: docsWithInternal,
+      exportedAt: fixedDate,
+    });
+    expect(combinedMd).toContain('## Documents');
+    expect(combinedMd).toContain('`.zip`');
+    expect(combinedMd).toContain('| API Contract | `api-contract` | 3 | active |');
+    expect(combinedMd).toContain('| Old Draft \\| Superseded | `old-draft` | 1 | archived |');
+    expect(combinedMd).not.toContain('GET /v1/health');
+    expect(combinedMd).not.toContain('Legacy archived notes');
+  });
+
+  it('sanitizes and deduplicates doc filenames in ZIP archives', () => {
+    const unsafeDocs: RoomDoc[] = [
+      { ...sampleDocs[0]!, slug: '../escape/path:bad' },
+      { ...sampleDocs[1]!, slug: 'a'.repeat(52) },
+      { ...sampleDocs[2]!, slug: `${'a'.repeat(51)}b` },
+    ];
+    const zip = buildRoomArchiveZip({
+      room: sampleRoom,
+      messages: sampleMessages,
+      tasks: sampleTasks,
+      docs: unsafeDocs,
+      exportedAt: fixedDate,
+    });
+    const text = new TextDecoder().decode(zip);
+    expect(text).not.toContain('docs/..');
+    expect(text).toContain('docs/escape-path-bad.md');
+    expect(text).toContain(`docs/${'a'.repeat(48)}.md`);
+    expect(text).toContain(`docs/${'a'.repeat(48)}-2.md`);
+  });
+
+  it('degrades gracefully when fetching docs fails without blocking chat export', async () => {
+    // Total listing failure
+    const totalFail = await fetchDocsForExport(
+      async () => { throw new Error('redis down'); },
+      async () => sampleDocs[0]!,
+    );
+    expect(totalFail).toEqual({ docs: [], docsFetchFailed: true });
+
+    // Partial per-doc fetch failure still returns the docs that succeeded
+    const partialFail = await fetchDocsForExport(
+      async () => sampleDocs.slice(0, 2),
+      async slug => {
+        if (slug === 'release-checklist') throw new Error('timeout');
+        return sampleDocs[0]!;
+      },
+    );
+    expect(partialFail.docs.map(d => d.slug)).toEqual(['api-contract']);
+    expect(partialFail.docsFetchFailed).toBe(true);
+
+    // Summary-only failure helper
+    const summaryFail = await fetchDocSummariesForExport(async () => { throw new Error('offline'); });
+    expect(summaryFail).toEqual({ docSummaries: [], docsFetchFailed: true });
+
+    // ZIP still completes with discussion + tasks + JSON, no empty docs/, and README failure note
+    const zip = buildRoomArchiveZip({
+      room: sampleRoom,
+      messages: sampleMessages,
+      tasks: sampleTasks,
+      docs: totalFail.docs,
+      docsFetchFailed: totalFail.docsFetchFailed,
+      exportedAt: fixedDate,
+    });
+    const text = new TextDecoder().decode(zip);
+    expect(text).toContain('discussion.md');
+    expect(text).toContain('tasks.md');
+    expect(text).toContain('room-export.json');
+    expect(text).not.toContain('docs/');
+    expect(text).toContain('Live documents could not be fetched during export and could not be included');
+
+    // Combined Markdown also notes fetch failure cleanly
+    const md = buildCombinedMarkdown({
+      room: sampleRoom,
+      messages: sampleMessages,
+      tasks: sampleTasks,
+      docSummaries: summaryFail.docSummaries,
+      docsFetchFailed: summaryFail.docsFetchFailed,
+      exportedAt: fixedDate,
+    });
+    expect(md).toContain('## Discussion');
+    expect(md).toContain('Live documents could not be fetched');
   });
 });
