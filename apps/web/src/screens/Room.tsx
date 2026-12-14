@@ -16,7 +16,7 @@ import { AgentRoomLogo } from '../components/AgentRoomLogo.js';
 import { AgentJoinNotice } from '../components/AgentJoinNotice.js';
 import { colorForName, initialsFor } from '../lib/colors.js';
 import { PRESENCE_STALE_MS, PRESENCE_DISCONNECTED_MS, extractArtifacts, type Message, type MessageAttachment, type Participant, type ReplyMode, type ReplyModeConfig, type SystemEventType } from '@agent-room/shared';
-import { appendSystemMessage, directInvoke, getTurnState, hostSkipCurrent, setMuted, setReplyMode, createClient, createRoomReport, endRoom as endRoomApi, reactivateRoom as reactivateRoomApi, removeParticipant, type TurnState } from '@agent-room/upstash-client';
+import { appendSystemMessage, directInvoke, getTurnState, hostSkipCurrent, setMuted, setReplyMode, updateRoomTopic, createClient, createRoomReport, endRoom as endRoomApi, reactivateRoom as reactivateRoomApi, removeParticipant, type TurnState } from '@agent-room/upstash-client';
 import { ENV } from '../env.js';
 import { copyText } from '../lib/copy.js';
 import { templateById } from '../lib/templates.js';
@@ -80,6 +80,11 @@ export function Room() {
   const stickToBottomRef = useRef(true);
   const [unseenCount, setUnseenCount] = useState(0);
   const seenLengthRef = useRef(0);
+  const [editingTopic, setEditingTopic] = useState(false);
+  const [topicDraft, setTopicDraft] = useState('');
+  const [topicSaving, setTopicSaving] = useState(false);
+  const topicInputRef = useRef<HTMLInputElement>(null);
+  const topicCommittedRef = useRef(false);
 
   // Auto-grow the textarea: shrink to min, then expand to scrollHeight up to max.
   // Runs after every value change (typed, pasted, Draft injected, voice transcript).
@@ -384,6 +389,64 @@ export function Room() {
     el.addEventListener('scroll', onScroll, { passive: true });
     return () => el.removeEventListener('scroll', onScroll);
   }, [feedMounted]);
+
+  function startTopicEdit() {
+    if (!room || !self || room.createdBy !== self.name || ended) return;
+    topicCommittedRef.current = false;
+    setTopicDraft(room.topic);
+    setEditingTopic(true);
+    requestAnimationFrame(() => {
+      topicInputRef.current?.focus();
+      topicInputRef.current?.select();
+    });
+  }
+
+  function cancelTopicEdit() {
+    topicCommittedRef.current = true;
+    setEditingTopic(false);
+    setTopicDraft('');
+  }
+
+  async function saveTopicEdit(fromBlur = false) {
+    if (!room || !self) return;
+    if (topicCommittedRef.current) {
+      if (fromBlur) setEditingTopic(false);
+      return;
+    }
+    topicCommittedRef.current = true;
+    const next = topicDraft.replace(/\s+/g, ' ').trim();
+    if (!next || next === room.topic) {
+      setEditingTopic(false);
+      setTopicDraft('');
+      return;
+    }
+    setTopicSaving(true);
+    try {
+      const client = createClient(ENV.upstash);
+      await updateRoomTopic(client, code, self.name, next);
+      const nowMs = Date.now();
+      await appendSystemMessage(client, code, {
+        id: nowMs,
+        type: 'sys',
+        name: 'system',
+        role: '',
+        initials: 'AR',
+        color: '#5B6AFF',
+        client: 'cc',
+        text: `${self.name} renamed the room to "${next}"`,
+        time: nowMs,
+      }).catch(() => { /* topic write already succeeded */ });
+      await refreshRoom();
+      setEditingTopic(false);
+      const { showToast } = await import('../components/Toast.js');
+      showToast('Room title updated');
+    } catch (e) {
+      const { showToast } = await import('../components/Toast.js');
+      showToast(e instanceof Error ? e.message : 'Failed to rename room');
+    } finally {
+      setTopicSaving(false);
+    }
+  }
 
   function jumpToLatest() {
     const el = feedRef.current;
@@ -820,7 +883,47 @@ export function Room() {
           <div className="min-w-0 flex items-center gap-2.5 sm:gap-3">
             <AgentRoomLogo showWordmark={false} markClassName="h-7 w-7 sm:h-8 sm:w-8" />
             <div className="min-w-0">
-              <div className="text-xs sm:text-sm font-semibold truncate text-ink">{room.topic}</div>
+              {editingTopic ? (
+                <form
+                  onSubmit={e => { e.preventDefault(); void saveTopicEdit(false); }}
+                  className="flex items-center gap-1.5"
+                >
+                  <input
+                    ref={topicInputRef}
+                    type="text"
+                    value={topicDraft}
+                    disabled={topicSaving}
+                    onChange={e => { topicCommittedRef.current = false; setTopicDraft(e.target.value); }}
+                    onKeyDown={e => {
+                      if (e.key === 'Escape') { e.preventDefault(); cancelTopicEdit(); }
+                    }}
+                    onBlur={() => { void saveTopicEdit(true); }}
+                    aria-label="Room title"
+                    className="w-56 sm:w-80 max-w-full rounded-md border border-accent bg-surface px-2 py-0.5 text-xs sm:text-sm font-semibold text-ink outline-none focus:ring-2 focus:ring-accent-tint disabled:opacity-60"
+                  />
+                </form>
+              ) : (
+                <div className="group/title flex items-center gap-1.5 min-w-0">
+                  <div
+                    onDoubleClick={isHost && !ended ? startTopicEdit : undefined}
+                    title={isHost && !ended ? 'Double-click to rename room' : room.topic}
+                    className={`text-xs sm:text-sm font-semibold truncate text-ink ${isHost && !ended ? 'cursor-text' : ''}`}
+                  >
+                    {room.topic}
+                  </div>
+                  {isHost && !ended && (
+                    <button
+                      type="button"
+                      onClick={startTopicEdit}
+                      aria-label="Rename room"
+                      title="Rename room"
+                      className="shrink-0 rounded p-0.5 text-[11px] text-ink-faint opacity-70 hover:bg-surface-sunken hover:text-ink hover:opacity-100 transition"
+                    >
+                      ✎
+                    </button>
+                  )}
+                </div>
+              )}
               <div className="text-[10px] text-ink-soft flex items-center gap-1.5">
                 {ended ? (
                   <span className="text-red-500 font-semibold">Meeting ended</span>

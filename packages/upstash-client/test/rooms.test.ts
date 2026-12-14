@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { AVATAR_PALETTE, type Room } from '@agent-room/shared';
-import { createClient, createRoom, getRoom, RoomNotFoundError, casRoom, ConcurrencyError, joinRoom, InterviewRoomBusyError } from '../src/index.js';
+import { createClient, createRoom, getRoom, RoomNotFoundError, RoomClosedError, casRoom, ConcurrencyError, joinRoom, InterviewRoomBusyError, updateRoomTopic, NotHostError } from '../src/index.js';
 
 const ENV = { url: 'https://example.upstash.io', token: 't' };
 
@@ -410,6 +410,55 @@ describe('joinRoom', () => {
       });
 
       expect(updated.participants).toHaveLength(3);
+    });
+  });
+
+  describe('updateRoomTopic', () => {
+    const baseRoom: Room = {
+      code: 'ABC-DEF-GHJ',
+      topic: 'Initial topic',
+      createdAt: 0,
+      createdBy: 'Host',
+      status: 'active',
+      version: 2,
+      participants: [
+        { name: 'Host', role: 'Host', color: '#000', initials: 'HO', client: 'web', joinedAt: 0, lastSeenAt: 0, canSpeak: true },
+        { name: 'Alice', role: '', color: '#222', initials: 'AL', client: 'web', joinedAt: 10, lastSeenAt: 10, canSpeak: true },
+      ],
+    };
+
+    it('lets the host rename an active room while keeping TTL and participants', async () => {
+      const fetchMock = vi.fn()
+        .mockResolvedValueOnce(mockResp({ result: JSON.stringify(baseRoom) }))
+        .mockResolvedValueOnce(mockResp({ result: 'OK' }));
+      vi.stubGlobal('fetch', fetchMock);
+
+      const client = createClient(ENV);
+      const updated = await updateRoomTopic(client, 'ABC-DEF-GHJ', 'Host', '  Q4   launch   plan  ');
+      expect(updated.topic).toBe('Q4 launch plan');
+      expect(updated.version).toBe(3);
+      expect(updated.participants).toHaveLength(2);
+      const setCmd = JSON.parse((fetchMock.mock.calls[1]![1] as { body: string }).body);
+      expect(setCmd[0]).toBe('SET');
+      expect(setCmd[3]).toBe('KEEPTTL');
+    });
+
+    it('rejects renames on ended rooms with RoomClosedError', async () => {
+      const endedRoom: Room = { ...baseRoom, status: 'ended' };
+      vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(mockResp({ result: JSON.stringify(endedRoom) })));
+      const client = createClient(ENV);
+      await expect(updateRoomTopic(client, 'ABC-DEF-GHJ', 'Host', 'After end')).rejects.toBeInstanceOf(RoomClosedError);
+    });
+
+    it('rejects non-host rename attempts with NotHostError', async () => {
+      vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(mockResp({ result: JSON.stringify(baseRoom) })));
+      const client = createClient(ENV);
+      await expect(updateRoomTopic(client, 'ABC-DEF-GHJ', 'Alice', 'Hijacked')).rejects.toBeInstanceOf(NotHostError);
+    });
+
+    it('rejects empty topics', async () => {
+      const client = createClient(ENV);
+      await expect(updateRoomTopic(client, 'ABC-DEF-GHJ', 'Host', '   ')).rejects.toThrow(/empty/i);
     });
   });
 });
