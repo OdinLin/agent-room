@@ -23,6 +23,13 @@ body { background: #F4F5F7; }
 .typing-dot { animation: typing-dot 1.2s ease-in-out infinite; }
 @media (prefers-reduced-motion: reduce) { .typing-dot { animation: none; opacity: 0.6; } }
 
+/* Active keyword match during in-room chat search navigation. */
+mark[data-search-hit="true"].search-hit-active {
+  background: #f59e0b;
+  color: #111827;
+  box-shadow: 0 0 0 2px color-mix(in oklch, #f59e0b 45%, transparent);
+}
+
 /* Room task board: one short animation per real state change (see
    components/taskMotion.ts for what triggers each). */
 /* A new task drops into its lane. */

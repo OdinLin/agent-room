@@ -6,7 +6,7 @@ import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
 import type { Message } from '@agent-room/shared';
-import { Bubble, ambiguousParticipantNames } from './Bubble.js';
+import { Bubble, MentionNamesProvider, ambiguousParticipantNames, countBubbleMatches } from './Bubble.js';
 
 const message = {
   id: 1, type: 'msg', name: 'Robin', initials: 'RO', color: '#111', role: 'host', text: 'Hello **room**', client: 'web', time: 0,
@@ -30,6 +30,52 @@ describe('Bubble', () => {
     expect(stdHtml).toContain('max-w-[min(640px,86%)]');
     const wideHtml = renderToStaticMarkup(createElement(Bubble, { message, self: false, widthMode: 'wide' }));
     expect(wideHtml).toContain('max-w-[96%]');
+  });
+
+  it('highlights matching keywords in prose, inline code, URLs, mentions, fenced code, and system messages with exact count parity', () => {
+    const rich = {
+      ...message,
+      text: 'İstanbul @deploy-bot check `deployTarget` at https://deploy.example.com\n```ts\nconst deployTarget = true;\n```',
+    } as Message;
+    const mentionNames = 'deploy-bot';
+    const expected = countBubbleMatches(rich, 'deploy', mentionNames);
+    expect(expected).toBe(4);
+
+    const hitHtml = renderToStaticMarkup(
+      createElement(
+        MentionNamesProvider,
+        { value: mentionNames },
+        createElement(Bubble, {
+          message: rich,
+          self: false,
+          highlightQuery: 'deploy',
+          activeLocalHitIndex: 2,
+        }),
+      ),
+    );
+    expect((hitHtml.match(/data-search-hit="true"/g) ?? []).length).toBe(expected);
+    expect((hitHtml.match(/data-search-active="true"/g) ?? []).length).toBe(1);
+    expect(hitHtml).toContain('search-hit-active');
+
+    const sysMsg = {
+      ...message,
+      id: 2,
+      type: 'sys',
+      text: 'Reply mode changed to open',
+      metadata: { eventType: 'mode_changed', modeAtSend: 'sequential' },
+    } as Message;
+    expect(countBubbleMatches(sysMsg, 'sequential')).toBe(1);
+    const sysHtml = renderToStaticMarkup(createElement(Bubble, {
+      message: sysMsg,
+      self: false,
+      highlightQuery: 'sequential',
+      activeLocalHitIndex: 0,
+    }));
+    expect((sysHtml.match(/data-search-hit="true"/g) ?? []).length).toBe(1);
+    expect((sysHtml.match(/data-search-active="true"/g) ?? []).length).toBe(1);
+
+    const clearedHtml = renderToStaticMarkup(createElement(Bubble, { message: rich, self: false, highlightQuery: '' }));
+    expect(clearedHtml).not.toContain('data-search-hit');
   });
 });
 

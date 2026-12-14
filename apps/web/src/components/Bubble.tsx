@@ -4,11 +4,19 @@ import type { Message, MessageAttachment } from '@agent-room/shared';
 import { normalizeEscapedWhitespace, repairMojibake } from '@agent-room/shared';
 import { mentionTokenSource } from '../lib/mentions.js';
 import { bubbleMaxWidthClass, type ChatWidthMode } from '../lib/roomLayoutPrefs.js';
+import { countTextMatches, splitTextByQuery } from '../lib/chatSearch.js';
 
 interface Props {
   message: Message;
   self: boolean;
   widthMode?: ChatWidthMode;
+  // Active search query for rendered-body keyword highlighting. Pass ""
+  // when search is closed so memoized bubbles stay memoized and clear marks.
+  highlightQuery?: string;
+  // 0-based index of the active search match *within this bubble*, or -1 when
+  // the active match is in another bubble. Passing a per-bubble index keeps
+  // every non-active memoized bubble unchanged while stepping through matches.
+  activeLocalHitIndex?: number;
   // When the same display name is held by multiple clients in the room (e.g.
   // "Robin · web" and "Robin · cc"), the parent passes the set of ambiguous
   // names so we can disambiguate by suffixing with the client kind.
@@ -41,11 +49,19 @@ export function ambiguousParticipantNames(participants: ReadonlyArray<{ name: st
 const MentionNamesContext = createContext<string>('');
 export const MentionNamesProvider = MentionNamesContext.Provider;
 
-export const Bubble = memo(function Bubble({ message, self, widthMode = 'standard', ambiguousNames }: Props) {
+export const Bubble = memo(function Bubble({
+  message,
+  self,
+  widthMode = 'standard',
+  highlightQuery = '',
+  activeLocalHitIndex = -1,
+  ambiguousNames,
+}: Props) {
   if (message.type === 'sys') {
+    const cursor: HighlightCursor = { next: 0, active: activeLocalHitIndex };
     return (
       <div className="mx-auto max-w-[min(620px,92%)] rounded-full border border-border-faint bg-surface px-3 py-1.5 text-center text-[11px] font-semibold text-ink-soft shadow-sm">
-        {systemEventLabel(message)}
+        {renderHighlightedPlain(systemEventLabel(message), highlightQuery, 'sys', cursor)}
       </div>
     );
   }
@@ -67,7 +83,13 @@ export const Bubble = memo(function Bubble({ message, self, widthMode = 'standar
           <span>· {new Date(message.time).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</span>
         </div>
         <div className={`px-3 py-2 text-[13px] leading-relaxed rounded-t-[14px] break-words ${bubble}`}>
-          {message.text.trim() && <MessageText text={message.text} />}
+          {message.text.trim() && (
+            <MessageText
+              text={message.text}
+              highlightQuery={highlightQuery}
+              activeLocalHitIndex={activeLocalHitIndex}
+            />
+          )}
           {message.attachments?.length ? <AttachmentList attachments={message.attachments} /> : null}
         </div>
       </div>
@@ -210,34 +232,137 @@ function HtmlPreview({ html }: { html: string }) {
   );
 }
 
-function CodeBlock({ lines, lang }: { lines: string[]; lang?: string }) {
+interface HighlightCursor {
+  next: number;
+  active: number;
+}
+
+function renderHighlightedPlain(
+  text: string,
+  query: string,
+  keyPrefix: string,
+  cursor: HighlightCursor,
+): ReactNode {
+  if (!query.trim()) return text;
+  const segments = splitTextByQuery(text, query);
+  if (segments.length === 1 && !segments[0]!.match) return text;
+  return segments.map((seg, idx) => {
+    if (!seg.match) return <span key={`${keyPrefix}-${idx}`}>{seg.text}</span>;
+    const isActive = cursor.next === cursor.active;
+    cursor.next += 1;
+    return (
+      <mark
+        key={`${keyPrefix}-${idx}`}
+        data-search-hit="true"
+        data-search-active={isActive ? 'true' : undefined}
+        className={isActive
+          ? 'rounded bg-amber-200/90 px-0.5 text-ink search-hit-active'
+          : 'rounded bg-amber-200/90 px-0.5 text-ink'}
+      >
+        {seg.text}
+      </mark>
+    );
+  });
+}
+
+/**
+ * Count the exact number of `<mark data-search-hit="true">` elements `Bubble`
+ * will render for `message` and `query`. Uses the same block parser and inline
+ * tokenizer as rendering so filter counts, hit totals, and active indices stay
+ * strictly 1:1 with rendered DOM marks.
+ */
+export function countBubbleMatches(message: Message, query: string, mentionNames = ''): number {
+  const q = query.trim();
+  if (!q) return 0;
+  if (message.type === 'sys') {
+    return countTextMatches(systemEventLabel(message), q);
+  }
+  if (!message.text.trim()) return 0;
+  const blocks = parseBlocks(repairMojibake(normalizeEscapedWhitespace(message.text)));
+  let total = 0;
+  for (const block of blocks) {
+    if (block.type === 'code') {
+      total += countTextMatches(block.lines.join('\n'), q);
+    } else if (block.type === 'list') {
+      for (const item of block.items) {
+        total += countInlineMatches(item.replace(/^(\d+[.)]|[-*•])\s+/, ''), mentionNames, q);
+      }
+    } else if (block.type === 'heading') {
+      total += countInlineMatches(block.text.replace(/^#{1,3}\s*/, ''), mentionNames, q);
+    } else if (block.type === 'table') {
+      for (const cell of block.header) total += countInlineMatches(cell, mentionNames, q);
+      for (const row of block.rows) {
+        for (const cell of row) total += countInlineMatches(cell, mentionNames, q);
+      }
+    } else {
+      total += countInlineMatches(block.text, mentionNames, q);
+    }
+  }
+  return total;
+}
+
+function CodeBlock({
+  lines,
+  lang,
+  highlightQuery = '',
+  activeLocalHitIndex = -1,
+}: {
+  lines: string[];
+  lang?: string;
+  highlightQuery?: string;
+  activeLocalHitIndex?: number;
+}) {
   const code = lines.join('\n');
   const langKey = (lang ?? '').trim().toLowerCase().replace(/^\./, '');
   const isHtml = langKey === 'html' || langKey === 'htm'
     || (!langKey && /^\s*(<!doctype html|<html[\s>])/i.test(code));
+  const cursor: HighlightCursor = { next: 0, active: activeLocalHitIndex };
   return (
     <div className="space-y-1">
       {/* Phones: soft-wrap long lines, since sideways scroll inside a bubble is
           easy to miss. Wider screens keep the original line breaks. */}
       <pre className="max-w-full overflow-x-auto whitespace-pre-wrap break-words sm:whitespace-pre sm:break-normal rounded-lg bg-ink text-white/90 px-3 py-2 text-[11px] leading-relaxed">
-        <code>{code}</code>
+        <code>{renderHighlightedPlain(code, highlightQuery, 'codeblk', cursor)}</code>
       </pre>
       {isHtml && code.trim() && <HtmlPreview html={code} />}
     </div>
   );
 }
 
-function MessageText({ text }: { text: string }) {
+function MessageText({
+  text,
+  highlightQuery = '',
+  activeLocalHitIndex = -1,
+}: {
+  text: string;
+  highlightQuery?: string;
+  activeLocalHitIndex?: number;
+}) {
   // repairMojibake: messages stored before the send path repaired a latin1
   // round-trip still render as the text their author meant.
   const blocks = useMemo(() => parseBlocks(repairMojibake(normalizeEscapedWhitespace(text))), [text]);
   const mentionNames = useContext(MentionNamesContext);
+  const cursor: HighlightCursor = { next: 0, active: activeLocalHitIndex };
+  const trimmedQuery = highlightQuery.trim();
 
   return (
     <div className="space-y-2">
       {blocks.map((block, index) => {
         if (block.type === 'code') {
-          return <CodeBlock key={index} lines={block.lines} lang={block.lang} />;
+          const codeHits = trimmedQuery ? countTextMatches(block.lines.join('\n'), trimmedQuery) : 0;
+          const codeActive = cursor.active >= cursor.next && cursor.active < cursor.next + codeHits
+            ? cursor.active - cursor.next
+            : -1;
+          cursor.next += codeHits;
+          return (
+            <CodeBlock
+              key={index}
+              lines={block.lines}
+              lang={block.lang}
+              highlightQuery={highlightQuery}
+              activeLocalHitIndex={codeActive}
+            />
+          );
         }
 
         if (block.type === 'list') {
@@ -246,7 +371,7 @@ function MessageText({ text }: { text: string }) {
           return (
             <ListTag key={index} className={`${ordered ? 'list-decimal' : 'list-disc'} pl-5 space-y-1`}>
               {block.items.map((item, itemIndex) => (
-                <li key={itemIndex}>{renderInline(item.replace(/^(\d+[.)]|[-*•])\s+/, ''), mentionNames)}</li>
+                <li key={itemIndex}>{renderInline(item.replace(/^(\d+[.)]|[-*•])\s+/, ''), mentionNames, highlightQuery, cursor)}</li>
               ))}
             </ListTag>
           );
@@ -255,7 +380,7 @@ function MessageText({ text }: { text: string }) {
         if (block.type === 'heading') {
           return (
             <div key={index} className="font-semibold text-[13px] text-current">
-              {renderInline(block.text.replace(/^#{1,3}\s*/, ''), mentionNames)}
+              {renderInline(block.text.replace(/^#{1,3}\s*/, ''), mentionNames, highlightQuery, cursor)}
             </div>
           );
         }
@@ -268,7 +393,7 @@ function MessageText({ text }: { text: string }) {
                   <tr>
                     {block.header.map((cell, cellIndex) => (
                       <th key={cellIndex} scope="col" className="px-3 py-1.5 text-left font-semibold whitespace-nowrap">
-                        {renderInline(cell, mentionNames)}
+                        {renderInline(cell, mentionNames, highlightQuery, cursor)}
                       </th>
                     ))}
                   </tr>
@@ -278,7 +403,7 @@ function MessageText({ text }: { text: string }) {
                     <tr key={rowIndex} className={rowIndex < block.rows.length - 1 ? 'border-b border-current/10' : ''}>
                       {row.map((cell, cellIndex) => (
                         <td key={cellIndex} className="px-3 py-1.5 align-top">
-                          {renderInline(cell, mentionNames)}
+                          {renderInline(cell, mentionNames, highlightQuery, cursor)}
                         </td>
                       ))}
                     </tr>
@@ -291,7 +416,7 @@ function MessageText({ text }: { text: string }) {
 
         return (
           <p key={index} className="whitespace-pre-wrap">
-            {renderInline(block.text, mentionNames)}
+            {renderInline(block.text, mentionNames, highlightQuery, cursor)}
           </p>
         );
       })}
@@ -450,15 +575,25 @@ const ARTIFACT_TONE: Record<string, string> = {
   RESULT:   'bg-violet-100 text-violet-800 ring-violet-200',
 };
 
-function renderInline(text: string, mentionNames = ''): ReactNode[] {
-  const nodes: ReactNode[] = [];
+type InlineToken =
+  | { type: 'plain'; text: string }
+  | { type: 'artifact'; kind: string }
+  | { type: 'mention'; prefix: string; mention: string }
+  | { type: 'code'; text: string }
+  | { type: 'bold'; text: string }
+  | { type: 'link'; href: string; trailing: string };
+
+function tokenizeInline(text: string, mentionNames = ''): InlineToken[] {
+  const tokens: InlineToken[] = [];
   let lastIndex = 0;
   let match: RegExpExecArray | null;
   const INLINE_PATTERN = inlinePatternFor(mentionNames);
   INLINE_PATTERN.lastIndex = 0;
 
   while ((match = INLINE_PATTERN.exec(text))) {
-    if (match.index > lastIndex) nodes.push(text.slice(lastIndex, match.index));
+    if (match.index > lastIndex) {
+      tokens.push({ type: 'plain', text: text.slice(lastIndex, match.index) });
+    }
 
     const artifactMarker = match[1];
     const mentionPrefix = match[2] ?? '';
@@ -466,52 +601,102 @@ function renderInline(text: string, mentionNames = ''): ReactNode[] {
     const value = match[4] ?? '';
 
     if (artifactMarker) {
-      const kind = artifactMarker.slice(1, -1).toUpperCase();
-      const tone = ARTIFACT_TONE[kind] ?? 'bg-black/10 text-current ring-black/10';
+      tokens.push({ type: 'artifact', kind: artifactMarker.slice(1, -1).toUpperCase() });
+    } else if (mention) {
+      tokens.push({ type: 'mention', prefix: mentionPrefix, mention });
+    } else if (value.startsWith('`')) {
+      tokens.push({ type: 'code', text: value.slice(1, -1) });
+    } else if (value.startsWith('**')) {
+      tokens.push({ type: 'bold', text: value.slice(2, -2) });
+    } else {
+      const trailing = value.match(/[.,;:!?)\]"']+$/)?.[0] ?? '';
+      const href = trailing ? value.slice(0, -trailing.length) : value;
+      tokens.push({ type: 'link', href, trailing });
+    }
+
+    lastIndex = match.index + match[0].length;
+  }
+
+  if (lastIndex < text.length) tokens.push({ type: 'plain', text: text.slice(lastIndex) });
+  return tokens;
+}
+
+function countInlineMatches(text: string, mentionNames: string, query: string): number {
+  let total = 0;
+  for (const token of tokenizeInline(text, mentionNames)) {
+    if (token.type === 'plain' || token.type === 'code' || token.type === 'bold') {
+      total += countTextMatches(token.text, query);
+    } else if (token.type === 'artifact') {
+      total += countTextMatches(token.kind, query);
+    } else if (token.type === 'mention') {
+      if (token.prefix) total += countTextMatches(token.prefix, query);
+      total += countTextMatches(token.mention, query);
+    } else {
+      total += countTextMatches(token.href, query);
+      if (token.trailing) total += countTextMatches(token.trailing, query);
+    }
+  }
+  return total;
+}
+
+function renderInline(
+  text: string,
+  mentionNames = '',
+  highlightQuery = '',
+  cursor: HighlightCursor = { next: 0, active: -1 },
+): ReactNode[] {
+  const nodes: ReactNode[] = [];
+  for (const token of tokenizeInline(text, mentionNames)) {
+    if (token.type === 'plain') {
+      nodes.push(renderHighlightedPlain(token.text, highlightQuery, `txt-${nodes.length}`, cursor));
+    } else if (token.type === 'artifact') {
+      const tone = ARTIFACT_TONE[token.kind] ?? 'bg-black/10 text-current ring-black/10';
       nodes.push(
         <span
           key={nodes.length}
           className={`inline-flex items-center rounded-md px-1.5 py-0.5 mr-1 text-[10px] font-bold uppercase tracking-wider ring-1 ring-inset ${tone}`}
         >
-          {kind}
+          {renderHighlightedPlain(token.kind, highlightQuery, `art-${nodes.length}`, cursor)}
         </span>,
       );
-    } else if (mention) {
+    } else if (token.type === 'mention') {
       // @mention — colour the whole "@name" token (including the "@")
       // so the addressed participant pops out of the default body text. The
       // prefix boundary prevents package versions/emails from being highlighted.
-      if (mentionPrefix) nodes.push(mentionPrefix);
+      if (token.prefix) {
+        nodes.push(renderHighlightedPlain(token.prefix, highlightQuery, `mpre-${nodes.length}`, cursor));
+      }
       nodes.push(
         <span key={nodes.length} className="font-semibold text-accent">
-          {mention}
+          {renderHighlightedPlain(token.mention, highlightQuery, `mnt-${nodes.length}`, cursor)}
         </span>,
       );
-    } else if (value.startsWith('`')) {
+    } else if (token.type === 'code') {
       nodes.push(
         // break-all: inline code is usually a filename / identifier with no
         // natural break points — without this a long one (e.g.
         // pet_snacks_release_checklist.docx) can't wrap and runs off the right
         // edge of the bubble on mobile.
         <code key={nodes.length} className="break-all rounded bg-black/10 px-1 py-0.5 text-[.92em]">
-          {value.slice(1, -1)}
+          {renderHighlightedPlain(token.text, highlightQuery, `code-${nodes.length}`, cursor)}
         </code>,
       );
-    } else if (value.startsWith('**')) {
-      nodes.push(<strong key={nodes.length}>{value.slice(2, -2)}</strong>);
-    } else {
-      const trailing = value.match(/[.,;:!?)\]"']+$/)?.[0] ?? '';
-      const href = trailing ? value.slice(0, -trailing.length) : value;
+    } else if (token.type === 'bold') {
       nodes.push(
-        <a key={nodes.length} href={href} target="_blank" rel="noreferrer" className="font-semibold underline underline-offset-2">
-          {href}
+        <strong key={nodes.length}>
+          {renderHighlightedPlain(token.text, highlightQuery, `bold-${nodes.length}`, cursor)}
+        </strong>,
+      );
+    } else {
+      nodes.push(
+        <a key={nodes.length} href={token.href} target="_blank" rel="noreferrer" className="font-semibold underline underline-offset-2">
+          {renderHighlightedPlain(token.href, highlightQuery, `url-${nodes.length}`, cursor)}
         </a>,
       );
-      if (trailing) nodes.push(trailing);
+      if (token.trailing) {
+        nodes.push(renderHighlightedPlain(token.trailing, highlightQuery, `utr-${nodes.length}`, cursor));
+      }
     }
-
-    lastIndex = match.index + match[0].length;
   }
-
-  if (lastIndex < text.length) nodes.push(text.slice(lastIndex));
   return nodes;
 }

@@ -1,8 +1,8 @@
-import { useRef, useState, useEffect, useCallback, useMemo, type ClipboardEvent, type DragEvent } from 'react';
+import { useRef, useState, useEffect, useCallback, useMemo, useDeferredValue, type ClipboardEvent, type DragEvent } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
 import { useRoom } from '../hooks/useRoom.js';
 import { useTaskBoard } from '../hooks/useTaskBoard.js';
-import { Bubble, MentionNamesProvider, ambiguousParticipantNames } from '../components/Bubble.js';
+import { Bubble, MentionNamesProvider, ambiguousParticipantNames, countBubbleMatches } from '../components/Bubble.js';
 import { insertMentionText, mentionCandidates as findMentionCandidates, mentionQueryAt, mentionRoleLabel } from '../lib/mentions.js';
 import { AgentCapabilities } from '../components/AgentCapabilities.js';
 import { TaskBoard, canRuleOn } from '../components/TaskBoard.js';
@@ -28,6 +28,7 @@ import {
   type ChatWidthMode,
   type RoomLayoutPrefs,
 } from '../lib/roomLayoutPrefs.js';
+import { dedupeParticipantNames, stepMatchIndex } from '../lib/chatSearch.js';
 import { templateById } from '../lib/templates.js';
 import { ALLOWED_ATTACHMENT_TYPES, MAX_ATTACHMENTS_PER_MESSAGE, deleteRoomBlobs, formatBytes, uploadAttachment } from '../lib/upload.js';
 
@@ -97,6 +98,13 @@ export function Room() {
   const [layoutPrefs, setLayoutPrefs] = useState<RoomLayoutPrefs>(loadRoomLayoutPrefs);
   const [leaving, setLeaving] = useState(false);
   const leavingRef = useRef(false);
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [authorFilter, setAuthorFilter] = useState('');
+  const [hideSystem, setHideSystem] = useState(false);
+  const [activeHitIndex, setActiveHitIndex] = useState(0);
+  const [searchNavTick, setSearchNavTick] = useState(0);
+  const searchInputRef = useRef<HTMLInputElement>(null);
 
   // Auto-grow the textarea: shrink to min, then expand to scrollHeight up to max.
   // Runs after every value change (typed, pasted, Draft injected, voice transcript).
@@ -500,6 +508,87 @@ export function Room() {
     }
   }
 
+  const effectiveSearchQuery = searchOpen ? searchQuery : '';
+  const deferredSearchQuery = useDeferredValue(effectiveSearchQuery);
+  const normalizedSearchQuery = deferredSearchQuery.trim();
+  const effectiveAuthorFilter = searchOpen ? authorFilter : '';
+  const effectiveHideSystem = searchOpen ? hideSystem : false;
+  const isFiltering = Boolean(normalizedSearchQuery || effectiveAuthorFilter || effectiveHideSystem);
+  const mentionNames = useMemo(
+    () => (room?.participants ?? []).map(p => p.name).join('\n'),
+    [room?.participants],
+  );
+  const senderFilterOptions = useMemo(
+    () => dedupeParticipantNames(room?.participants ?? []),
+    [room?.participants],
+  );
+
+  // Derive filtered messages, total hit count, and per-message hit ranges in
+  // render so counts and rendered <mark> nodes stay strictly 1:1 without
+  // DOM-diffing effects.
+  const searchPlan = useMemo(() => {
+    const filtered: Message[] = [];
+    const hitRanges = new Map<number, { start: number; count: number }>();
+    let totalHits = 0;
+    const author = effectiveAuthorFilter.trim();
+    for (const m of messages) {
+      if (effectiveHideSystem && m.type === 'sys') continue;
+      if (author && m.name !== author) continue;
+      if (normalizedSearchQuery) {
+        const count = countBubbleMatches(m, normalizedSearchQuery, mentionNames);
+        if (count === 0) continue;
+        hitRanges.set(m.id, { start: totalHits, count });
+        totalHits += count;
+      }
+      filtered.push(m);
+    }
+    return { visibleMessages: filtered, hitRanges, totalHits };
+  }, [messages, normalizedSearchQuery, effectiveAuthorFilter, effectiveHideSystem, mentionNames]);
+
+  const { visibleMessages, hitRanges, totalHits: searchHitCount } = searchPlan;
+  const effectiveActiveHitIndex = searchHitCount === 0
+    ? -1
+    : Math.min(Math.max(activeHitIndex, 0), searchHitCount - 1);
+
+  const closeSearch = useCallback(() => {
+    setSearchOpen(false);
+    setSearchQuery('');
+    setAuthorFilter('');
+    setHideSystem(false);
+    setActiveHitIndex(0);
+  }, []);
+
+  const openSearch = useCallback(() => {
+    setSearchOpen(true);
+    setMobilePanel('chat');
+    requestAnimationFrame(() => {
+      searchInputRef.current?.focus();
+      searchInputRef.current?.select();
+    });
+  }, []);
+
+  // Reset active match only when the query or filters themselves change —
+  // incoming polls appending new messages keep the user's current match.
+  useEffect(() => {
+    setActiveHitIndex(0);
+  }, [normalizedSearchQuery, effectiveAuthorFilter, effectiveHideSystem]);
+
+  // Scroll the declaratively-marked active match into view on query/step changes.
+  useEffect(() => {
+    if (effectiveActiveHitIndex < 0 || !normalizedSearchQuery) return;
+    const active = feedRef.current?.querySelector<HTMLElement>('mark[data-search-active="true"]');
+    if (!active) return;
+    stickToBottomRef.current = false;
+    const calm = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    active.scrollIntoView({ behavior: calm ? 'auto' : 'smooth', block: 'center' });
+  }, [effectiveActiveHitIndex, normalizedSearchQuery, effectiveAuthorFilter, effectiveHideSystem, searchNavTick]);
+
+  function stepSearchHit(delta: 1 | -1) {
+    if (searchHitCount <= 0) return;
+    setActiveHitIndex(curr => stepMatchIndex(curr, searchHitCount, delta));
+    setSearchNavTick(t => t + 1);
+  }
+
   function jumpToLatest() {
     const el = feedRef.current;
     if (!el) return;
@@ -563,7 +652,6 @@ export function Room() {
     ? findMentionCandidates(activeRoom.participants, mentionLookup.query, me.name)
     : [];
   const showMentionSuggestions = composerFocused && !!mentionLookup && mentionCandidates.length > 0;
-  const mentionNames = activeRoom.participants.map(p => p.name).join('\n');
   // Agents we are still expecting a reply from (see lib/thinkingIndicator.ts):
   // dots in the feed, an arc round the avatar. Present agents only.
   const presentAgents = roomAgents.filter(p => {
@@ -1354,23 +1442,142 @@ export function Room() {
                     </button>
                   ))}
                 </div>
+                {messages.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => (searchOpen ? closeSearch() : openSearch())}
+                    aria-expanded={searchOpen}
+                    className={`rounded-md border px-2.5 py-1 text-[11px] font-semibold transition ${
+                      searchOpen
+                        ? 'border-accent bg-accent-tint text-accent'
+                        : 'border-border-faint bg-surface-softer text-ink-muted hover:text-ink'
+                    }`}
+                  >
+                    {searchOpen ? 'Close search' : 'Search'}
+                  </button>
+                )}
                 {ended && <span className="text-[10px] font-semibold text-red-500">Ended</span>}
               </div>
             </div>
 
+            {searchOpen && (
+              <div className="flex flex-wrap items-center gap-2 border-b border-border-faint bg-surface-softer px-3.5 sm:px-5 py-2 text-xs">
+                <div className="flex min-w-[180px] flex-1 items-center gap-1.5 rounded-md border border-border bg-surface px-2.5 py-1 focus-within:border-accent">
+                  <input
+                    ref={searchInputRef}
+                    type="text"
+                    value={searchQuery}
+                    onChange={e => setSearchQuery(e.target.value)}
+                    onKeyDown={e => {
+                      if (e.key === 'Escape') { e.preventDefault(); closeSearch(); }
+                      else if (e.key === 'Enter' && searchHitCount > 0) {
+                        e.preventDefault();
+                        stepSearchHit(e.shiftKey ? -1 : 1);
+                      }
+                    }}
+                    placeholder="Search messages…"
+                    aria-label="Search messages"
+                    className="min-w-0 flex-1 bg-transparent text-xs text-ink outline-none placeholder:text-ink-faint"
+                  />
+                  {normalizedSearchQuery && (
+                    <div className="flex shrink-0 items-center gap-1 text-[11px] text-ink-soft">
+                      <span className="font-mono">
+                        {searchHitCount > 0 ? `${effectiveActiveHitIndex + 1}/${searchHitCount}` : '0/0'}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => stepSearchHit(-1)}
+                        disabled={searchHitCount === 0}
+                        aria-label="Previous match"
+                        title="Previous match (Shift+Enter)"
+                        className="rounded px-1 py-0.5 hover:bg-surface-sunken disabled:opacity-40"
+                      >
+                        ↑
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => stepSearchHit(1)}
+                        disabled={searchHitCount === 0}
+                        aria-label="Next match"
+                        title="Next match (Enter)"
+                        className="rounded px-1 py-0.5 hover:bg-surface-sunken disabled:opacity-40"
+                      >
+                        ↓
+                      </button>
+                    </div>
+                  )}
+                </div>
+                <select
+                  value={authorFilter}
+                  onChange={e => setAuthorFilter(e.target.value)}
+                  aria-label="Filter by sender"
+                  className="rounded-md border border-border bg-surface px-2 py-1 text-[11px] text-ink outline-none focus:border-accent"
+                >
+                  <option value="">All senders</option>
+                  {senderFilterOptions.map(name => (
+                    <option key={name} value={name}>{name}</option>
+                  ))}
+                </select>
+                <label className="inline-flex items-center gap-1.5 text-[11px] text-ink-muted select-none cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={hideSystem}
+                    onChange={e => setHideSystem(e.target.checked)}
+                    className="rounded border-border accent-accent"
+                  />
+                  Hide system
+                </label>
+                <button
+                  type="button"
+                  onClick={closeSearch}
+                  aria-label="Close search and clear highlights"
+                  className="rounded-md px-2 py-1 text-[11px] font-medium text-ink-soft hover:bg-surface-sunken hover:text-ink"
+                >
+                  Clear
+                </button>
+              </div>
+            )}
+
             <div ref={feedRef} className="flex-1 min-w-0 overflow-y-auto overflow-x-hidden p-3 sm:p-5 bg-surface-soft relative">
               <div className={`${chatTrackWidthClass(layoutPrefs.chatWidth)} flex min-h-full flex-col gap-3`}>
+              {isFiltering && (
+                <div className="mx-auto rounded-full border border-accent/25 bg-accent-tint/60 px-3 py-1 text-[11px] font-medium text-accent">
+                  Showing {visibleMessages.length} of {messages.length} {messages.length === 1 ? 'message' : 'messages'}
+                </div>
+              )}
               <MentionNamesProvider value={mentionNames}>
-                {messages.map(m => (
-                  <Bubble
-                    key={m.id}
-                    message={m}
-                    widthMode={layoutPrefs.chatWidth}
-                    self={m.name === self.name}
-                    ambiguousNames={ambiguousNames}
-                  />
-                ))}
+                {visibleMessages.map(m => {
+                  const range = hitRanges.get(m.id);
+                  const activeLocalHitIndex = range
+                    && effectiveActiveHitIndex >= range.start
+                    && effectiveActiveHitIndex < range.start + range.count
+                    ? effectiveActiveHitIndex - range.start
+                    : -1;
+                  return (
+                    <Bubble
+                      key={m.id}
+                      message={m}
+                      widthMode={layoutPrefs.chatWidth}
+                      highlightQuery={normalizedSearchQuery}
+                      activeLocalHitIndex={activeLocalHitIndex}
+                      self={m.name === self.name}
+                      ambiguousNames={ambiguousNames}
+                    />
+                  );
+                })}
               </MentionNamesProvider>
+              {isFiltering && visibleMessages.length === 0 && (
+                <div className="m-auto py-8 text-center text-xs text-ink-soft space-y-2">
+                  <div>No messages match the current filter.</div>
+                  <button
+                    type="button"
+                    onClick={closeSearch}
+                    className="rounded-md border border-border bg-surface px-3 py-1 text-[11px] font-semibold text-ink hover:border-accent hover:text-accent"
+                  >
+                    Clear search
+                  </button>
+                </div>
+              )}
               <TypingIndicator agents={thinkingAgents} />
 
               {messages.length === 0 && (
