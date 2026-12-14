@@ -643,6 +643,15 @@ export async function updateRoomTopic(
       throw new NotHostError(requesterName, current.createdBy);
     }
     if (current.topic === cleaned) return current;
+    // Interview rooms are identified by topic (see isInterviewTopic), so a
+    // rename must not turn a room into, or out of, an interview room.
+    if (isInterviewTopic(current.topic) !== isInterviewTopic(cleaned)) {
+      throw new Error(
+        isInterviewTopic(current.topic)
+          ? 'Interview room titles must keep the word "interview".'
+          : 'Room titles cannot contain the word "interview".',
+      );
+    }
     return { ...current, topic: cleaned };
   });
 }

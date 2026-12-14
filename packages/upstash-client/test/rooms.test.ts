@@ -456,6 +456,16 @@ describe('joinRoom', () => {
       await expect(updateRoomTopic(client, 'ABC-DEF-GHJ', 'Alice', 'Hijacked')).rejects.toBeInstanceOf(NotHostError);
     });
 
+    it('refuses renames that would change whether the room is an interview room', async () => {
+      vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(mockResp({ result: JSON.stringify(baseRoom) })));
+      const client = createClient(ENV);
+      await expect(updateRoomTopic(client, 'ABC-DEF-GHJ', 'Host', 'Mock Interview')).rejects.toThrow(/interview/i);
+
+      const interviewRoom: Room = { ...baseRoom, topic: 'AI Interview' };
+      vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(mockResp({ result: JSON.stringify(interviewRoom) })));
+      await expect(updateRoomTopic(client, 'ABC-DEF-GHJ', 'Host', 'Team sync')).rejects.toThrow(/interview/i);
+    });
+
     it('rejects empty topics', async () => {
       const client = createClient(ENV);
       await expect(updateRoomTopic(client, 'ABC-DEF-GHJ', 'Host', '   ')).rejects.toThrow(/empty/i);
