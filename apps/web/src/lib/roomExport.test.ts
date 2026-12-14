@@ -65,6 +65,18 @@ const sampleMessages: Message[] = [
     text: '[DECISION] Ship the archive export as zero-dependency PKZIP.',
     client: 'web',
     time: Date.parse('2026-12-14T10:05:00Z'),
+    attachments: [
+      {
+        id: 'att_1',
+        type: 'file',
+        url: 'https://cdn.example.com/spec.pdf',
+        storageKey: 'rooms/ABC-DEF-GHJ/internal-blob-key.pdf',
+        name: 'spec.pdf',
+        size: 1024,
+        mime: 'application/pdf',
+        uploadedAt: Date.parse('2026-12-14T10:05:00Z'),
+      },
+    ],
   },
   {
     id: 2,
@@ -138,13 +150,15 @@ describe('roomExport', () => {
     expect(combined).toContain('# Task Board — API Design: v2 / Launch');
   });
 
-  it('strips secret hashes and private owner identifiers from JSON exports', () => {
+  it('strips secret hashes, private owner identifiers, and internal attachment storageKey from JSON exports', () => {
     const raw = buildSanitizedExportJson({ room: sampleRoom, messages: sampleMessages, tasks: sampleTasks, exportedAt: fixedDate });
     expect(raw).not.toContain('host-secret-hash');
     expect(raw).not.toContain('seat-secret-hash');
     expect(raw).not.toContain('robin@private.example');
     expect(raw).not.toContain('usr_secret_123');
     expect(raw).not.toContain('fp_secret');
+    expect(raw).not.toContain('internal-blob-key.pdf');
+    expect(raw).toContain('https://cdn.example.com/spec.pdf');
 
     const parsed = JSON.parse(raw) as {
       schemaVersion: number;

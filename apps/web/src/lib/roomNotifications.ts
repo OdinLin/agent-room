@@ -88,7 +88,8 @@ export function formatUnreadDocumentTitle(unreadCount: number, baseTitle: string
 
 /**
  * Build an SVG data URI favicon that overlays a red unread counter onto the
- * real `/favicon.svg` 4-dot Agent Room mark.
+ * real 4-dot Agent Room mark (mirrors `apps/web/public/favicon.svg` — keep
+ * those base shapes in sync if the site favicon changes).
  */
 export function buildUnreadFaviconDataUri(unreadCount: number): string {
   const badge = unreadCount > 99 ? '99+' : String(unreadCount);

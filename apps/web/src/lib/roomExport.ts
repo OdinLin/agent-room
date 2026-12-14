@@ -214,12 +214,21 @@ export function buildSanitizedExportJson(input: RoomExportInput): string {
     })),
   };
 
+  const sanitizedMessages = messages.map(m => (
+    m.attachments?.length
+      ? {
+          ...m,
+          attachments: m.attachments.map(({ storageKey: _storageKey, ...att }) => att),
+        }
+      : m
+  ));
+
   const payload = {
     schemaVersion: 1,
     exportedAt,
     room: sanitizedRoom,
     artifacts,
-    messages,
+    messages: sanitizedMessages,
     tasks,
   };
   return `${JSON.stringify(payload, null, 2)}\n`;

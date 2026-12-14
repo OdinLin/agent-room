@@ -116,7 +116,9 @@ export function Room() {
   const [searchQuery, setSearchQuery] = useState('');
   const [authorFilter, setAuthorFilter] = useState('');
   const [hideSystem, setHideSystem] = useState(false);
-  const [activeHitIndex, setActiveHitIndex] = useState(0);
+  // Pair the active match index with its query/filter key so changing the query
+  // resets to match 0 during render without triggering a double scroll.
+  const [activeHitState, setActiveHitState] = useState<{ key: string; index: number }>({ key: '', index: 0 });
   const [searchNavTick, setSearchNavTick] = useState(0);
   const searchInputRef = useRef<HTMLInputElement>(null);
   const [notifyPrefs, setNotifyPrefs] = useState<NotificationPrefs>(loadNotificationPrefs);
@@ -509,7 +511,7 @@ export function Room() {
   }, []);
 
   const updateNotifyPrefs = useCallback((patch: Partial<NotificationPrefs>) => {
-    primeNotificationAudio();
+    if (patch.sound) primeNotificationAudio();
     setNotifyPrefs(prev => {
       const next = { ...prev, ...patch };
       saveNotificationPrefs(next);
@@ -587,16 +589,18 @@ export function Room() {
   }, [messages, normalizedSearchQuery, effectiveAuthorFilter, effectiveHideSystem, mentionNames]);
 
   const { visibleMessages, hitRanges, totalHits: searchHitCount } = searchPlan;
+  const searchStateKey = `${normalizedSearchQuery}\0${effectiveAuthorFilter}\0${effectiveHideSystem ? '1' : '0'}`;
+  const rawActiveHitIndex = activeHitState.key === searchStateKey ? activeHitState.index : 0;
   const effectiveActiveHitIndex = searchHitCount === 0
     ? -1
-    : Math.min(Math.max(activeHitIndex, 0), searchHitCount - 1);
+    : Math.min(Math.max(rawActiveHitIndex, 0), searchHitCount - 1);
 
   const closeSearch = useCallback(() => {
     setSearchOpen(false);
     setSearchQuery('');
     setAuthorFilter('');
     setHideSystem(false);
-    setActiveHitIndex(0);
+    setActiveHitState({ key: '', index: 0 });
   }, []);
 
   const openSearch = useCallback(() => {
@@ -608,12 +612,6 @@ export function Room() {
     });
   }, []);
 
-  // Reset active match only when the query or filters themselves change —
-  // incoming polls appending new messages keep the user's current match.
-  useEffect(() => {
-    setActiveHitIndex(0);
-  }, [normalizedSearchQuery, effectiveAuthorFilter, effectiveHideSystem]);
-
   // Scroll the declaratively-marked active match into view on query/step changes.
   useEffect(() => {
     if (effectiveActiveHitIndex < 0 || !normalizedSearchQuery) return;
@@ -622,31 +620,39 @@ export function Room() {
     stickToBottomRef.current = false;
     const calm = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
     active.scrollIntoView({ behavior: calm ? 'auto' : 'smooth', block: 'center' });
-  }, [effectiveActiveHitIndex, normalizedSearchQuery, effectiveAuthorFilter, effectiveHideSystem, searchNavTick]);
+  }, [effectiveActiveHitIndex, searchStateKey, normalizedSearchQuery, searchNavTick]);
 
   function stepSearchHit(delta: 1 | -1) {
     if (searchHitCount <= 0) return;
-    setActiveHitIndex(curr => stepMatchIndex(curr, searchHitCount, delta));
+    const nextIndex = stepMatchIndex(effectiveActiveHitIndex, searchHitCount, delta);
+    setActiveHitState({ key: searchStateKey, index: nextIndex });
     setSearchNavTick(t => t + 1);
   }
 
-  // Unlock Web Audio on first user interaction and clear unread badge on return.
+  // Clear unread badge on returning to the tab.
   useEffect(() => {
     const clearTabUnread = () => {
       if (!document.hidden) setTabUnreadCount(0);
     };
-    const onGesture = () => primeNotificationAudio();
     window.addEventListener('focus', clearTabUnread);
     document.addEventListener('visibilitychange', clearTabUnread);
-    window.addEventListener('pointerdown', onGesture, { passive: true, once: true });
-    window.addEventListener('keydown', onGesture, { passive: true, once: true });
     return () => {
       window.removeEventListener('focus', clearTabUnread);
       document.removeEventListener('visibilitychange', clearTabUnread);
+    };
+  }, []);
+
+  // Only create/prime AudioContext on user gesture when sound chimes are enabled.
+  useEffect(() => {
+    if (!notifyPrefs.sound) return;
+    const onGesture = () => primeNotificationAudio();
+    window.addEventListener('pointerdown', onGesture, { passive: true, once: true });
+    window.addEventListener('keydown', onGesture, { passive: true, once: true });
+    return () => {
       window.removeEventListener('pointerdown', onGesture);
       window.removeEventListener('keydown', onGesture);
     };
-  }, []);
+  }, [notifyPrefs.sound]);
 
   // Only update document.title while there are unreads, and never write room
   // topics into document.title (analytics captures page_title).
@@ -682,7 +688,8 @@ export function Room() {
       return;
     }
     const incoming = collectNotifiableMessages(messages, seenMessageIdsRef.current, self.name);
-    for (const m of messages) seenMessageIdsRef.current.add(m.id);
+    // Keep the seen-id set bounded to the current message window.
+    seenMessageIdsRef.current = new Set(messages.map(m => m.id));
     if (incoming.length === 0) return;
 
     const tabHidden = document.hidden;
@@ -703,7 +710,9 @@ export function Room() {
       }
     }
 
-    if (notifyPrefs.toast) {
+    // Skip queuing auto-dismissing popups while the tab is hidden (they would
+    // expire before the user ever switches back).
+    if (notifyPrefs.toast && !tabHidden) {
       const additions: MessageAlertItem[] = incoming.slice(-3).map(m => ({
         id: `${m.id}-${Math.random().toString(36).slice(2, 6)}`,
         messageId: m.id,
@@ -1257,7 +1266,7 @@ export function Room() {
             <div className="relative">
               <button
                 type="button"
-                onClick={() => { primeNotificationAudio(); setNotifyMenuOpen(o => !o); }}
+                onClick={() => setNotifyMenuOpen(o => !o)}
                 aria-expanded={notifyMenuOpen}
                 aria-label="Notification settings"
                 className="inline-flex items-center gap-1.5 rounded-md border border-border-faint bg-surface-softer px-2 py-1.5 sm:py-1 text-[11px] sm:text-[10px] font-semibold text-ink-muted hover:text-ink transition"
@@ -1674,6 +1683,22 @@ export function Room() {
                 {ended && <span className="text-[10px] font-semibold text-red-500">Ended</span>}
               </div>
             </div>
+            {messages.length > 0 && (
+              <div className="flex lg:hidden items-center justify-end gap-2 px-3 py-1.5 border-b border-border-faint bg-surface">
+                <button
+                  type="button"
+                  onClick={() => (searchOpen ? closeSearch() : openSearch())}
+                  aria-expanded={searchOpen}
+                  className={`rounded-md border px-2.5 py-1 text-[11px] font-semibold transition ${
+                    searchOpen
+                      ? 'border-accent bg-accent-tint text-accent'
+                      : 'border-border-faint bg-surface-softer text-ink-muted hover:text-ink'
+                  }`}
+                >
+                  {searchOpen ? 'Close search' : 'Search'}
+                </button>
+              </div>
+            )}
 
             {searchOpen && (
               <div className="flex flex-wrap items-center gap-2 border-b border-border-faint bg-surface-softer px-3.5 sm:px-5 py-2 text-xs">

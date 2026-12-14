@@ -116,8 +116,11 @@ export function RoomExportMenu({ room, messages, tasks, reportBusy, onExportRepo
             className="flex w-full flex-col items-start rounded-lg px-2.5 py-2 text-left hover:bg-surface-softer transition"
           >
             <span className="font-semibold text-ink">Download JSON (.json)</span>
-            <span className="text-[10px] text-ink-soft">Structured backup (secrets stripped)</span>
+            <span className="text-[10px] text-ink-soft">Structured backup (auth hashes stripped)</span>
           </button>
+          <div className="px-2.5 py-1 text-[10px] text-ink-faint">
+            Exports include the room code — share with care while active.
+          </div>
           {onExportReport && (
             <>
               <div className="my-1 border-t border-border-faint" />
