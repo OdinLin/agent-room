@@ -3,12 +3,18 @@ import { createContext, memo, useContext, useMemo, useState, type ReactNode } fr
 import type { Message, MessageAttachment } from '@agent-room/shared';
 import { normalizeEscapedWhitespace, repairMojibake } from '@agent-room/shared';
 import { mentionTokenSource } from '../lib/mentions.js';
+import { copyText } from '../lib/copy.js';
+import { buildMessagePermalink } from '../lib/messageLinks.js';
 import { bubbleMaxWidthClass, type ChatWidthMode } from '../lib/roomLayoutPrefs.js';
 import { countTextMatches, splitTextByQuery } from '../lib/chatSearch.js';
 
 interface Props {
   message: Message;
   self: boolean;
+  // 1-based absolute message sequence number for #N anchors, floor-jump, and ?msg=N links.
+  seq?: number;
+  roomCode?: string;
+  highlighted?: boolean;
   widthMode?: ChatWidthMode;
   // Active search query for rendered-body keyword highlighting. Pass ""
   // when search is closed so memoized bubbles stay memoized and clear marks.
@@ -52,15 +58,24 @@ export const MentionNamesProvider = MentionNamesContext.Provider;
 export const Bubble = memo(function Bubble({
   message,
   self,
+  seq,
+  roomCode,
+  highlighted,
   widthMode = 'standard',
   highlightQuery = '',
   activeLocalHitIndex = -1,
   ambiguousNames,
 }: Props) {
+  const anchorId = seq ? `msg-seq-${seq}` : undefined;
   if (message.type === 'sys') {
     const cursor: HighlightCursor = { next: 0, active: activeLocalHitIndex };
     return (
-      <div data-msg-id={message.id} className="mx-auto max-w-[min(620px,92%)] rounded-full border border-border-faint bg-surface px-3 py-1.5 text-center text-[11px] font-semibold text-ink-soft shadow-sm">
+      <div
+        id={anchorId}
+        data-msg-id={message.id}
+        data-msg-seq={seq}
+        className={`mx-auto max-w-[min(620px,92%)] rounded-full border border-border-faint bg-surface px-3 py-1.5 text-center text-[11px] font-semibold text-ink-soft shadow-sm ${highlighted ? 'msg-jump-highlight' : ''}`}
+      >
         {renderHighlightedPlain(systemEventLabel(message), highlightQuery, 'sys', cursor)}
       </div>
     );
@@ -72,17 +87,60 @@ export const Bubble = memo(function Bubble({
     ? 'bg-accent-tint border border-accent-tint-border text-accent-deep rounded-bl-[14px] rounded-br-[4px]'
     : 'bg-surface-sunken text-ink rounded-bl-[4px] rounded-br-[14px]';
   const ambiguous = ambiguousNames?.has(message.name);
+  const handleCopyLink = () => {
+    if (!seq || !roomCode || typeof window === 'undefined') return;
+    const url = buildMessagePermalink(window.location.origin, roomCode, seq);
+    void copyText(url, `Link to #${seq} copied`);
+  };
+  const handleCopyBody = () => {
+    if (!message.text.trim()) return;
+    void copyText(message.text, 'Message copied');
+  };
   return (
-    <div data-msg-id={message.id} className={`flex gap-2 ${bubbleMaxWidthClass(widthMode)} ${row}`}>
+    <div id={anchorId} data-msg-id={message.id} data-msg-seq={seq} className={`group flex gap-2 ${bubbleMaxWidthClass(widthMode)} ${row}`}>
       <Avatar initials={message.initials} color={message.color} size="md" />
       <div className="min-w-0">
-        <div className={`text-[9px] text-ink-faint font-medium flex gap-1.5 mb-1 ${meta}`}>
+        <div className={`text-[9px] text-ink-faint font-medium flex flex-wrap items-center gap-1.5 mb-1 ${meta}`}>
+          {seq !== undefined && (
+            roomCode ? (
+              <button
+                type="button"
+                onClick={handleCopyLink}
+                title={`Copy link to #${seq}`}
+                className="font-mono text-ink-faint hover:text-accent transition"
+              >
+                #{seq}
+              </button>
+            ) : (
+              <span className="font-mono text-ink-faint">#{seq}</span>
+            )
+          )}
           <span className="font-semibold text-ink-muted">{message.name}</span>
           {ambiguous && <span className="text-ink-faint">· {message.client}</span>}
           {message.role && <span>· {message.role}</span>}
           <span>· {new Date(message.time).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</span>
+          <span className="bubble-actions inline-flex items-center gap-1 transition-opacity">
+            {message.text.trim() && (
+              <button
+                type="button"
+                onClick={handleCopyBody}
+                className="rounded px-1 py-0.5 text-[9px] text-ink-soft hover:bg-surface-sunken hover:text-ink"
+              >
+                Copy
+              </button>
+            )}
+            {seq !== undefined && roomCode && (
+              <button
+                type="button"
+                onClick={handleCopyLink}
+                className="rounded px-1 py-0.5 text-[9px] text-ink-soft hover:bg-surface-sunken hover:text-ink"
+              >
+                Copy link
+              </button>
+            )}
+          </span>
         </div>
-        <div className={`px-3 py-2 text-[13px] leading-relaxed rounded-t-[14px] break-words ${bubble}`}>
+        <div className={`px-3 py-2 text-[13px] leading-relaxed rounded-t-[14px] break-words ${bubble} ${highlighted ? 'msg-jump-highlight' : ''}`}>
           {message.text.trim() && (
             <MessageText
               text={message.text}

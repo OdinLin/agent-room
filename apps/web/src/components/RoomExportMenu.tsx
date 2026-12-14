@@ -13,11 +13,12 @@ interface Props {
   room: Room;
   messages: readonly Message[];
   tasks: readonly Task[];
+  firstSeq?: number;
   reportBusy?: boolean;
   onExportReport?: () => void;
 }
 
-export function RoomExportMenu({ room, messages, tasks, reportBusy, onExportReport }: Props) {
+export function RoomExportMenu({ room, messages, tasks, firstSeq = 1, reportBusy, onExportReport }: Props) {
   const [open, setOpen] = useState(false);
   const menuRef = useRef<HTMLDivElement>(null);
 
@@ -41,7 +42,7 @@ export function RoomExportMenu({ room, messages, tasks, reportBusy, onExportRepo
 
   function downloadZip() {
     const now = new Date();
-    const bytes = buildRoomArchiveZip({ room, messages, tasks, exportedAt: now });
+    const bytes = buildRoomArchiveZip({ room, messages, tasks, firstSeq, exportedAt: now });
     const copy = new Uint8Array(bytes.byteLength);
     copy.set(bytes);
     triggerFileDownload(
@@ -54,7 +55,7 @@ export function RoomExportMenu({ room, messages, tasks, reportBusy, onExportRepo
 
   function downloadMarkdown() {
     const now = new Date();
-    const md = buildCombinedMarkdown({ room, messages, tasks, exportedAt: now });
+    const md = buildCombinedMarkdown({ room, messages, tasks, firstSeq, exportedAt: now });
     triggerFileDownload(
       new Blob([md], { type: 'text/markdown;charset=utf-8' }),
       buildExportFilename(room.topic, room.code, 'md', now),
@@ -65,7 +66,7 @@ export function RoomExportMenu({ room, messages, tasks, reportBusy, onExportRepo
 
   function downloadJson() {
     const now = new Date();
-    const json = buildSanitizedExportJson({ room, messages, tasks, exportedAt: now });
+    const json = buildSanitizedExportJson({ room, messages, tasks, firstSeq, exportedAt: now });
     triggerFileDownload(
       new Blob([json], { type: 'application/json;charset=utf-8' }),
       buildExportFilename(room.topic, room.code, 'json', now),

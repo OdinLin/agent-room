@@ -148,6 +148,17 @@ describe('roomExport', () => {
     const combined = buildCombinedMarkdown({ room: sampleRoom, messages: sampleMessages, tasks: sampleTasks, exportedAt: fixedDate });
     expect(combined).toContain('## Discussion');
     expect(combined).toContain('# Task Board — API Design: v2 / Launch');
+
+    const trimmed = buildDiscussionMarkdown({
+      room: sampleRoom,
+      messages: sampleMessages,
+      tasks: sampleTasks,
+      firstSeq: 41,
+      exportedAt: fixedDate,
+    });
+    expect(trimmed).toContain('2 retained (#41–#42; earlier messages trimmed)');
+    expect(trimmed).toContain('### #41 · Robin (host)');
+    expect(trimmed).toContain('> **#42 · System');
   });
 
   it('strips secret hashes, private owner identifiers, and internal attachment storageKey from JSON exports', () => {

@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { Link, useParams, useNavigate } from 'react-router-dom';
+import { Link, useParams, useNavigate, useLocation } from 'react-router-dom';
 import { createClient, getRoom, joinRoom, verifyHostKey, HostNameTakenError, RoomNotFoundError } from '@agent-room/upstash-client';
 import type { Room } from '@agent-room/shared';
 import { isValidCode, CODE_LEN } from '@agent-room/shared';
@@ -10,6 +10,7 @@ import { AgentJoinQuickstart } from '../components/AgentJoinQuickstart.js';
 import { AgentJoinNotice } from '../components/AgentJoinNotice.js';
 import { colorForName, initialsFor } from '../lib/colors.js';
 import { readSavedName, saveName } from '../lib/savedName.js';
+import { preserveMsgQuery } from '../lib/messageLinks.js';
 
 function stripDashes(s: string) { return s.replace(/-/g, ''); }
 function withDashes(s: string) { return s.match(/.{1,3}/g)?.join('-') ?? s; }
@@ -17,6 +18,7 @@ function withDashes(s: string) { return s.match(/.{1,3}/g)?.join('-') ?? s; }
 export function Join() {
   const { code: codeParam = '' } = useParams();
   const navigate = useNavigate();
+  const location = useLocation();
   const [raw, setRaw] = useState(stripDashes(codeParam));
   const [room, setRoom] = useState<Room | null>(null);
   const [name, setName] = useState(readSavedName);
@@ -69,7 +71,7 @@ export function Join() {
       const finalName = result.participant.name;
       sessionStorage.setItem(`room:${room.code}:self`, JSON.stringify({ name: finalName, role: '' }));
       saveName(finalName);
-      navigate(`/r/${room.code}`);
+      navigate(`/r/${room.code}${preserveMsgQuery(location.search)}`);
     } catch (e) {
       if (e instanceof HostNameTakenError) {
         setErr(`The name "${name.trim()}" is reserved for the host of this room. Pick a different display name.`);
