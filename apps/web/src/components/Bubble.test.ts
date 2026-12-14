@@ -6,7 +6,8 @@ import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
 import type { Message } from '@agent-room/shared';
-import { Bubble, MentionNamesProvider, ambiguousParticipantNames, countBubbleMatches } from './Bubble.js';
+import { extractDocOutline } from '@agent-room/shared';
+import { Bubble, MarkdownBody, MentionNamesProvider, ambiguousParticipantNames, countBubbleMatches } from './Bubble.js';
 
 const message = {
   id: 1, type: 'msg', name: 'Robin', initials: 'RO', color: '#111', role: 'host', text: 'Hello **room**', client: 'web', time: 0,
@@ -92,6 +93,51 @@ describe('Bubble', () => {
     expect(html).toContain('Copy link');
     expect(html).toContain('bubble-actions');
     expect(html).toContain('msg-jump-highlight');
+  });
+});
+
+describe('MarkdownBody (docMode)', () => {
+  it('renders headings with 1:1 extractDocOutline line anchors, skips fenced code headings, and preserves literal escapes', () => {
+    const doc = [
+      '# Spec Title',
+      '',
+      '```md',
+      '# Not a real heading',
+      '```',
+      '',
+      '~~~bash',
+      '## Also inside tilde fence',
+      '~~~',
+      '',
+      '## Endpoints ##',
+      '> Note: literal \\n stays escaped',
+      '',
+      '---',
+      '',
+      '| Method | Path |',
+      '| --- | --- |',
+      '| GET | `/health` |',
+    ].join('\n');
+
+    const outline = extractDocOutline(doc);
+    expect(outline.map(o => [o.level, o.heading, o.startLine])).toEqual([
+      [1, 'Spec Title', 1],
+      [2, 'Endpoints', 11],
+    ]);
+
+    const html = renderToStaticMarkup(createElement(MarkdownBody, {
+      text: doc,
+      docMode: true,
+      headingIdPrefix: 'doc-spec-line-',
+    }));
+    expect(html).toContain('<h1 id="doc-spec-line-1" data-doc-line="1"');
+    expect(html).toContain('<h2 id="doc-spec-line-11" data-doc-line="11"');
+    expect(html).not.toContain('data-doc-line="4"');
+    expect(html).not.toContain('data-doc-line="8"');
+    expect(html).toContain('<blockquote');
+    expect(html).toContain('literal \\n stays escaped');
+    expect(html).toContain('<hr');
+    expect(html).toContain('<table');
   });
 });
 

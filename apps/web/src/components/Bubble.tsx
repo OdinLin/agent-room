@@ -518,7 +518,7 @@ export function countBubbleMatches(message: Message, query: string, mentionNames
       for (const row of block.rows) {
         for (const cell of row) total += countInlineMatches(cell, mentionNames, q);
       }
-    } else {
+    } else if (block.type === 'paragraph' || block.type === 'blockquote') {
       total += countInlineMatches(block.text, mentionNames, q);
     }
   }
@@ -557,20 +557,29 @@ function MessageText({
   text,
   highlightQuery = '',
   activeLocalHitIndex = -1,
+  docMode = false,
+  headingIdPrefix = 'doc-line-',
 }: {
   text: string;
   highlightQuery?: string;
   activeLocalHitIndex?: number;
+  docMode?: boolean;
+  headingIdPrefix?: string;
 }) {
   // repairMojibake: messages stored before the send path repaired a latin1
-  // round-trip still render as the text their author meant.
-  const blocks = useMemo(() => parseBlocks(repairMojibake(normalizeEscapedWhitespace(text))), [text]);
+  // round-trip still render as the text their author meant. In docMode we keep
+  // raw newlines intact so literal escape sequences stay accurate and 1-based
+  // heading line numbers match extractDocOutline() 1:1.
+  const blocks = useMemo(
+    () => parseBlocks(docMode ? text : repairMojibake(normalizeEscapedWhitespace(text)), docMode),
+    [text, docMode],
+  );
   const mentionNames = useContext(MentionNamesContext);
   const cursor: HighlightCursor = { next: 0, active: activeLocalHitIndex };
   const trimmedQuery = highlightQuery.trim();
 
   return (
-    <div className="space-y-2">
+    <div className={docMode ? 'space-y-3 text-[13.5px] leading-[1.65] text-ink' : 'space-y-2'}>
       {blocks.map((block, index) => {
         if (block.type === 'code') {
           const codeHits = trimmedQuery ? countTextMatches(block.lines.join('\n'), trimmedQuery) : 0;
@@ -601,7 +610,39 @@ function MessageText({
           );
         }
 
+        if (block.type === 'blockquote') {
+          return (
+            <blockquote
+              key={index}
+              className="border-l-2 border-accent/50 bg-paper-2/70 px-3 py-1.5 text-[13px] text-ink-muted whitespace-pre-wrap rounded-r-md"
+            >
+              {renderInline(block.text, mentionNames, highlightQuery, cursor)}
+            </blockquote>
+          );
+        }
+
+        if (block.type === 'hr') {
+          return <hr key={index} className="my-2 border-line" />;
+        }
+
         if (block.type === 'heading') {
+          if (docMode) {
+            const level = block.level ?? 2;
+            const headingId = block.line ? `${headingIdPrefix}${block.line}` : undefined;
+            const HeadingTag = (level === 1 ? 'h1' : level === 2 ? 'h2' : level === 3 ? 'h3' : level === 4 ? 'h4' : level === 5 ? 'h5' : 'h6') as keyof JSX.IntrinsicElements;
+            const cls = level === 1
+              ? 'text-[19px] font-bold tracking-tight text-ink pt-1 scroll-mt-3'
+              : level === 2
+                ? 'text-[15.5px] font-semibold text-ink border-b border-line pb-1 pt-2 scroll-mt-3'
+                : level === 3
+                  ? 'text-[14px] font-semibold text-ink pt-1.5 scroll-mt-3'
+                  : 'text-[13px] font-semibold text-ink-muted pt-1 scroll-mt-3';
+            return (
+              <HeadingTag key={index} id={headingId} data-doc-line={block.line} className={cls}>
+                {renderInline(block.text, mentionNames, highlightQuery, cursor)}
+              </HeadingTag>
+            );
+          }
           return (
             <div key={index} className="font-semibold text-[13px] text-current">
               {renderInline(block.text.replace(/^#{1,3}\s*/, ''), mentionNames, highlightQuery, cursor)}
@@ -648,10 +689,28 @@ function MessageText({
   );
 }
 
+/**
+ * Reusable lightweight Markdown renderer shared between chat bubbles and
+ * collaborative live documents (no additional Markdown library needed).
+ */
+export function MarkdownBody({
+  text,
+  docMode = true,
+  headingIdPrefix = 'doc-line-',
+}: {
+  text: string;
+  docMode?: boolean;
+  headingIdPrefix?: string;
+}) {
+  return <MessageText text={text} docMode={docMode} headingIdPrefix={headingIdPrefix} />;
+}
+
 type TextBlock =
   | { type: 'paragraph'; text: string }
-  | { type: 'heading'; text: string }
+  | { type: 'heading'; text: string; level?: number; line?: number }
   | { type: 'list'; items: string[] }
+  | { type: 'blockquote'; text: string }
+  | { type: 'hr' }
   | { type: 'code'; lines: string[]; lang?: string }
   | { type: 'table'; header: string[]; rows: string[][] };
 
@@ -670,13 +729,36 @@ function splitTableRow(line: string): string[] {
     .map(cell => cell.trim());
 }
 
-function parseBlocks(text: string): TextBlock[] {
-  const lines = text.replace(/\r\n/g, '\n').split('\n');
+function parseDocHeading(line: string): { level: number; text: string } | null {
+  let hashes = 0;
+  while (hashes < line.length && line.charCodeAt(hashes) === 35) {
+    hashes += 1;
+    if (hashes > 6) return null;
+  }
+  if (hashes === 0 || hashes >= line.length) return null;
+  const sep = line.charCodeAt(hashes);
+  if (sep !== 32 && sep !== 9) return null;
+  let text = line.slice(hashes + 1).trim();
+  if (!text) return null;
+  let end = text.length;
+  while (end > 0 && text.charCodeAt(end - 1) === 35) end -= 1;
+  if (end === 0) return null;
+  if (end < text.length && (text.charCodeAt(end - 1) === 32 || text.charCodeAt(end - 1) === 9)) {
+    text = text.slice(0, end).trimEnd();
+  }
+  return text ? { level: hashes, text } : null;
+}
+
+function parseBlocks(text: string, docMode = false): TextBlock[] {
+  const lines = text.replace(/\r\n?/g, '\n').split('\n');
   const blocks: TextBlock[] = [];
   let paragraph: string[] = [];
   let list: string[] = [];
+  let quote: string[] = [];
   let code: string[] | null = null;
   let codeLang: string | undefined;
+  let codeFenceChar: '`' | '~' | null = null;
+  let codeFenceLen = 0;
 
   function flushParagraph() {
     if (paragraph.length === 0) return;
@@ -691,10 +773,43 @@ function parseBlocks(text: string): TextBlock[] {
     list = [];
   }
 
+  function flushQuote() {
+    if (quote.length === 0) return;
+    blocks.push({ type: 'blockquote', text: quote.join('\n') });
+    quote = [];
+  }
+
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i]!;
-    if (line.trim().startsWith('```')) {
-      if (code) {
+    const trimmedStart = line.trimStart();
+    const isFence = docMode
+      ? (trimmedStart.startsWith('```') || trimmedStart.startsWith('~~~'))
+      : line.trim().startsWith('```');
+    if (isFence) {
+      if (docMode) {
+        const ch = trimmedStart[0] as '`' | '~';
+        let run = 0;
+        while (run < trimmedStart.length && trimmedStart[run] === ch) run += 1;
+        if (code) {
+          if (codeFenceChar === ch && run >= codeFenceLen && trimmedStart.slice(run).trim().length === 0) {
+            blocks.push({ type: 'code', lines: code, lang: codeLang });
+            code = null;
+            codeLang = undefined;
+            codeFenceChar = null;
+            codeFenceLen = 0;
+          } else {
+            code.push(line);
+          }
+        } else {
+          flushParagraph();
+          flushList();
+          flushQuote();
+          code = [];
+          codeFenceChar = ch;
+          codeFenceLen = run;
+          codeLang = trimmedStart.slice(run).trim() || undefined;
+        }
+      } else if (code) {
         blocks.push({ type: 'code', lines: code, lang: codeLang });
         code = null;
         codeLang = undefined;
@@ -716,10 +831,34 @@ function parseBlocks(text: string): TextBlock[] {
     if (!line.trim()) {
       flushParagraph();
       flushList();
+      flushQuote();
       continue;
     }
 
-    if (/^#{1,3}\s+/.test(line.trim())) {
+    if (docMode) {
+      const parsedHeading = parseDocHeading(line);
+      if (parsedHeading) {
+        flushParagraph();
+        flushList();
+        flushQuote();
+        blocks.push({ type: 'heading', text: parsedHeading.text, level: parsedHeading.level, line: i + 1 });
+        continue;
+      }
+      if (/^\s*(?:---+|\*\*\*+|___+)\s*$/.test(line)) {
+        flushParagraph();
+        flushList();
+        flushQuote();
+        blocks.push({ type: 'hr' });
+        continue;
+      }
+      if (/^\s*>\s?/.test(line)) {
+        flushParagraph();
+        flushList();
+        quote.push(line.replace(/^\s*>\s?/, ''));
+        continue;
+      }
+      flushQuote();
+    } else if (/^#{1,3}\s+/.test(line.trim())) {
       flushParagraph();
       flushList();
       blocks.push({ type: 'heading', text: line.trim() });
@@ -732,6 +871,7 @@ function parseBlocks(text: string): TextBlock[] {
     if (line.includes('|') && lines[i + 1] && TABLE_SEPARATOR_RE.test(lines[i + 1]!)) {
       flushParagraph();
       flushList();
+      flushQuote();
       const header = splitTableRow(line);
       const rows: string[][] = [];
       i += 1; // skip separator
@@ -747,6 +887,7 @@ function parseBlocks(text: string): TextBlock[] {
 
     if (/^\s*(?:[-*•]|\d+[.)])\s+/.test(line)) {
       flushParagraph();
+      flushQuote();
       list.push(line.trim());
       continue;
     }
@@ -757,9 +898,10 @@ function parseBlocks(text: string): TextBlock[] {
 
   flushParagraph();
   flushList();
+  flushQuote();
   if (code) blocks.push({ type: 'code', lines: code, lang: codeLang });
 
-  return blocks.length ? blocks : [{ type: 'paragraph', text }];
+  return blocks.length ? blocks : (text.trim() ? [{ type: 'paragraph', text }] : []);
 }
 
 // Inline patterns recognized inside a paragraph/list-item:

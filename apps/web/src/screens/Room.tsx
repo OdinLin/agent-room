@@ -2,7 +2,9 @@ import { useRef, useState, useEffect, useCallback, useMemo, useDeferredValue, ty
 import { useParams, useNavigate, useLocation } from 'react-router-dom';
 import { useRoom } from '../hooks/useRoom.js';
 import { useTaskBoard } from '../hooks/useTaskBoard.js';
+import { useRoomDocs } from '../hooks/useRoomDocs.js';
 import { Bubble, MentionNamesProvider, ambiguousParticipantNames, countBubbleMatches } from '../components/Bubble.js';
+import { RoomDocsPane } from '../components/RoomDocsPane.js';
 import { insertMentionText, mentionCandidates as findMentionCandidates, mentionQueryAt, mentionRoleLabel } from '../lib/mentions.js';
 import { AgentCapabilities } from '../components/AgentCapabilities.js';
 import { TaskBoard, canRuleOn } from '../components/TaskBoard.js';
@@ -378,7 +380,10 @@ export function Room() {
     }
   }
 
-  const [mobilePanel, setMobilePanel] = useState<'chat' | 'tasks' | 'people'>('chat');
+  const [mobilePanel, setMobilePanel] = useState<'chat' | 'docs' | 'tasks' | 'people'>('chat');
+  const [desktopView, setDesktopView] = useState<'discussion' | 'docs' | 'split'>('discussion');
+  const [isDesktop, setIsDesktop] = useState(() => (typeof window !== 'undefined' ? window.matchMedia('(min-width: 1024px)').matches : true));
+  const [isWideDesktop, setIsWideDesktop] = useState(() => (typeof window !== 'undefined' ? window.matchMedia('(min-width: 1280px)').matches : true));
   const [reportBusy, setReportBusy] = useState(false);
   // Typing in the draft box re-renders this screen on every keystroke. Keep
   // what depends only on the history out of that path: with a few hundred
@@ -395,6 +400,8 @@ export function Room() {
   // Board lives here, not inside TaskBoard, so the tab strip can badge how
   // many deliveries are waiting on a ruling while the user is on Chat.
   const taskBoard = useTaskBoard(code);
+  const docActor = useMemo(() => (self ? { name: self.name, client: 'web' as const } : null), [self]);
+  const roomDocs = useRoomDocs(code, docActor);
   // The owner's avatar hops when their task is verified and wobbles when it is blocked or rejected.
   const ownerReactions = useOwnerReactions(taskBoard.loaded ? taskBoard.board?.tasks ?? NO_TASKS : null);
   const openTaskCount = taskBoard.board?.tasks.filter(
@@ -633,6 +640,7 @@ export function Room() {
     if (!Number.isSafeInteger(seq) || seq < 1) return;
     stickToBottomRef.current = false;
     setMobilePanel('chat');
+    setDesktopView(v => (v === 'docs' ? 'discussion' : v));
     if (isFiltering && !document.getElementById(`msg-seq-${seq}`)) {
       closeSearch();
       setChatChip('all');
@@ -683,6 +691,7 @@ export function Room() {
   const openSearch = useCallback(() => {
     setSearchOpen(true);
     setMobilePanel('chat');
+    setDesktopView(v => (v === 'docs' ? 'discussion' : v));
     requestAnimationFrame(() => {
       searchInputRef.current?.focus();
       searchInputRef.current?.select();
@@ -812,6 +821,7 @@ export function Room() {
 
   const scrollToMessageById = useCallback((messageId: number) => {
     setMobilePanel('chat');
+    setDesktopView(v => (v === 'docs' ? 'discussion' : v));
     requestAnimationFrame(() => {
       const target = feedRef.current?.querySelector<HTMLElement>(`[data-msg-id="${messageId}"]`);
       if (target) {
@@ -839,13 +849,25 @@ export function Room() {
   }
 
   useEffect(() => {
-    const mq = window.matchMedia('(min-width: 1024px)');
-    const resetOnDesktop = () => {
-      if (mq.matches) setMobilePanel('chat');
+    const mqDesktop = window.matchMedia('(min-width: 1024px)');
+    const mqWide = window.matchMedia('(min-width: 1280px)');
+    const syncViewport = () => {
+      setIsDesktop(mqDesktop.matches);
+      setIsWideDesktop(mqWide.matches);
+      if (mqDesktop.matches) {
+        setMobilePanel(prev => {
+          if (prev === 'docs') setDesktopView('docs');
+          return 'chat';
+        });
+      }
     };
-    resetOnDesktop();
-    mq.addEventListener('change', resetOnDesktop);
-    return () => mq.removeEventListener('change', resetOnDesktop);
+    syncViewport();
+    mqDesktop.addEventListener('change', syncViewport);
+    mqWide.addEventListener('change', syncViewport);
+    return () => {
+      mqDesktop.removeEventListener('change', syncViewport);
+      mqWide.removeEventListener('change', syncViewport);
+    };
   }, []);
 
   if (error) return <div className="p-10 text-red-600">{error}</div>;
@@ -1484,9 +1506,10 @@ export function Room() {
           amber count when deliveries are waiting on a ruling so the signal
           reaches the user while they are still reading Chat.
         */}
-        <div className="lg:hidden grid grid-cols-3 gap-1.5 border-b border-line bg-paper-2 p-1.5 shrink-0" role="tablist">
+        <div className="lg:hidden grid grid-cols-4 gap-1.5 border-b border-line bg-paper-2 p-1.5 shrink-0" role="tablist">
           {([
             ['chat', 'Chat', messages.length, false],
+            ['docs', 'Docs', roomDocs.docs.length, false],
             ['tasks', 'Tasks', openTaskCount, reviewTaskCount > 0],
             ['people', 'People', room.participants.length, false],
           ] as const).map(([key, label, count, alert]) => {
@@ -1772,19 +1795,80 @@ export function Room() {
             </div>
           </aside>
 
-          <section className={`${mobilePanel === 'chat' ? 'flex' : 'hidden'} lg:flex min-h-0 min-w-0 flex-col`}>
-            <div className="shrink-0 border-b border-line bg-paper">
-              {/* Toolbar: title, reading width, jump to #N, search. */}
-              <div className="flex items-center justify-between gap-2 px-3 pt-2 sm:px-4">
-                <div className="min-w-0">
-                  <div className="flex items-center gap-2 text-[13px] font-semibold text-ink">
-                    Discussion
-                    {ended && <span className="rounded-full bg-red-50 px-2 py-0.5 text-[10px] font-semibold text-red-600">Ended</span>}
+          {(() => {
+            const isSplit = isDesktop && isWideDesktop && desktopView === 'split';
+            const showDocsPane = isDesktop ? (desktopView === 'docs' || isSplit) : mobilePanel === 'docs';
+            const showChatPane = isDesktop ? (desktopView !== 'docs') : mobilePanel === 'chat';
+            return (
+          <section className={`${mobilePanel === 'chat' || mobilePanel === 'docs' ? 'flex' : 'hidden'} lg:flex min-h-0 min-w-0 flex-col`}>
+            <div className={`${!isDesktop && mobilePanel === 'docs' ? 'hidden' : 'block'} shrink-0 border-b border-line bg-paper`}>
+              {/* Toolbar: Discussion / Docs / Split toggle, reading width, jump to #N, search. */}
+              <div className={`flex items-center justify-between gap-2 px-3 ${showChatPane ? 'pt-2' : 'py-2'} sm:px-4`}>
+                <div className="flex min-w-0 items-center gap-2.5">
+                  <div className="hidden lg:inline-flex items-center rounded-lg bg-paper-2 p-0.5 text-[12px]" role="tablist" aria-label="Workspace view">
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={desktopView === 'discussion'}
+                      onClick={() => setDesktopView('discussion')}
+                      className={`rounded-md px-2.5 py-1 transition ${
+                        desktopView === 'discussion'
+                          ? 'bg-paper font-semibold text-ink shadow-sm ring-1 ring-line'
+                          : 'text-ink-soft hover:text-ink'
+                      }`}
+                    >
+                      Discussion
+                    </button>
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={desktopView === 'docs'}
+                      onClick={() => setDesktopView('docs')}
+                      className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 transition ${
+                        desktopView === 'docs'
+                          ? 'bg-paper font-semibold text-ink shadow-sm ring-1 ring-line'
+                          : 'text-ink-soft hover:text-ink'
+                      }`}
+                    >
+                      <span>Docs</span>
+                      {roomDocs.docs.length > 0 && (
+                        <span className="rounded-full bg-accent-tint px-1.5 py-px font-mono text-[10px] font-semibold text-accent-deep">
+                          {roomDocs.docs.length}
+                        </span>
+                      )}
+                    </button>
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={desktopView === 'split'}
+                      onClick={() => setDesktopView('split')}
+                      className={`hidden xl:inline-flex items-center rounded-md px-2.5 py-1 transition ${
+                        desktopView === 'split'
+                          ? 'bg-paper font-semibold text-ink shadow-sm ring-1 ring-line'
+                          : 'text-ink-soft hover:text-ink'
+                      }`}
+                    >
+                      Split
+                    </button>
                   </div>
-                  <div className="hidden text-[11px] text-ink-faint sm:block">
-                    {messages.length === 0 ? 'No messages yet' : firstSeq > 1 ? `#${firstSeq}–#${lastSeq}` : `${lastSeq} messages`}
+                  <div className="min-w-0 lg:hidden">
+                    <div className="flex items-center gap-2 text-[13px] font-semibold text-ink">
+                      Discussion
+                      {ended && <span className="rounded-full bg-red-50 px-2 py-0.5 text-[10px] font-semibold text-red-600">Ended</span>}
+                    </div>
                   </div>
+                  {ended && (
+                    <span className="hidden lg:inline-flex rounded-full bg-red-50 px-2 py-0.5 text-[10px] font-semibold text-red-600">
+                      Ended
+                    </span>
+                  )}
+                  {showChatPane && (
+                    <div className="hidden text-[11px] text-ink-faint sm:block">
+                      {messages.length === 0 ? 'No messages yet' : firstSeq > 1 ? `#${firstSeq}–#${lastSeq}` : `${lastSeq} messages`}
+                    </div>
+                  )}
                 </div>
+                {showChatPane && (
                 <div className="flex shrink-0 items-center gap-1.5">
                   <div
                     role="group"
@@ -1852,8 +1936,10 @@ export function Room() {
                     </button>
                   )}
                 </div>
+                )}
               </div>
               {/* Filter chips. */}
+              {showChatPane && (
               <div className="flex items-center gap-1 overflow-x-auto px-3 py-2 sm:px-4 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden" role="tablist" aria-label="Chat filters">
                 {([
                   ['all', 'All', undefined],
@@ -1882,7 +1968,12 @@ export function Room() {
                   );
                 })}
               </div>
+              )}
             </div>
+            <MentionNamesProvider value={mentionNames}>
+            <div className={isSplit ? 'grid min-h-0 min-w-0 flex-1 grid-cols-2 divide-x divide-line' : 'flex min-h-0 min-w-0 flex-1 flex-col'}>
+            {showChatPane && (
+            <div className="flex min-h-0 min-w-0 flex-1 flex-col">
             {searchOpen && (
               <div className="flex flex-wrap items-center gap-2 border-b border-line bg-paper-2 px-3 sm:px-4 py-2 text-xs">
                 <div className="flex min-w-[180px] flex-1 items-center gap-1.5 rounded-md border border-border bg-surface px-2.5 py-1 focus-within:border-accent">
@@ -1968,8 +2059,7 @@ export function Room() {
                   Showing {visibleMessages.length} of {messages.length} {messages.length === 1 ? 'message' : 'messages'}
                 </div>
               )}
-              <MentionNamesProvider value={mentionNames}>
-                {visibleMessages.map(m => {
+              {visibleMessages.map(m => {
                   const seq = seqByMessageId.get(m.id);
                   const range = hitRanges.get(m.id);
                   const activeLocalHitIndex = range
@@ -1994,7 +2084,6 @@ export function Room() {
                     />
                   );
                 })}
-              </MentionNamesProvider>
               {isFiltering && visibleMessages.length === 0 && (
                 <div className="m-auto py-8 text-center text-xs text-ink-soft space-y-2">
                   <div>No messages match the current filter.</div>
@@ -2332,7 +2421,22 @@ export function Room() {
                 <div className="hidden sm:block px-1 text-[11px] text-ink-faint">Enter to send · Shift+Enter for a new line · @ to mention someone</div>
               </div>
             )}
+            </div>
+            )}
+            {showDocsPane && (
+              <RoomDocsPane
+                roomDocs={roomDocs}
+                isHost={isHost}
+                ended={ended}
+                canSpeak={myCanSpeak}
+                compact={isSplit}
+              />
+            )}
+            </div>
+            </MentionNamesProvider>
           </section>
+            );
+          })()}
 
           <aside className={`${mobilePanel === 'tasks' ? 'flex' : 'hidden'} lg:flex min-h-0 min-w-0 flex-col border-l border-border-faint bg-surface`}>
             {layoutPrefs.tasksCollapsed && (
