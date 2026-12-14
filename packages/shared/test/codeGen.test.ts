@@ -42,6 +42,15 @@ describe('generateCode', () => {
     }
   });
 
+  it('refuses to fall back to Math.random when crypto is unavailable', () => {
+    vi.stubGlobal('crypto', undefined);
+    try {
+      expect(() => generateCode()).toThrow(/getRandomValues/);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it('uses unbiased rejection sampling to skip out-of-range bytes', () => {
     const maxUnbiased = Math.floor(256 / CODE_CHARS.length) * CODE_CHARS.length;
     const cryptoSpy = vi.spyOn(globalThis.crypto, 'getRandomValues').mockImplementation((arr) => {

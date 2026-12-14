@@ -6,24 +6,20 @@ const MAX_UNBIASED_BYTE = Math.floor(256 / ALPHABET_LEN) * ALPHABET_LEN;
 
 function randomChars(count: number): string {
   const cryptoObj = globalThis.crypto;
-  if (cryptoObj && typeof cryptoObj.getRandomValues === 'function') {
-    let out = '';
-    const buf = new Uint8Array(Math.max(16, count * 2));
-    while (out.length < count) {
-      cryptoObj.getRandomValues(buf);
-      for (let i = 0; i < buf.length && out.length < count; i++) {
-        const byte = buf[i]!;
-        if (byte < MAX_UNBIASED_BYTE) {
-          out += CODE_CHARS[byte % ALPHABET_LEN]!;
-        }
+  // Room codes are access credentials: never fall back to a predictable PRNG.
+  if (!cryptoObj || typeof cryptoObj.getRandomValues !== 'function') {
+    throw new Error('crypto.getRandomValues is required to generate room codes');
+  }
+  let out = '';
+  const buf = new Uint8Array(Math.max(16, count * 2));
+  while (out.length < count) {
+    cryptoObj.getRandomValues(buf);
+    for (let i = 0; i < buf.length && out.length < count; i++) {
+      const byte = buf[i]!;
+      if (byte < MAX_UNBIASED_BYTE) {
+        out += CODE_CHARS[byte % ALPHABET_LEN]!;
       }
     }
-    return out;
-  }
-
-  let out = '';
-  for (let i = 0; i < count; i++) {
-    out += CODE_CHARS[Math.floor(Math.random() * ALPHABET_LEN)]!;
   }
   return out;
 }
