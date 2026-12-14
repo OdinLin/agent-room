@@ -42,7 +42,7 @@ export const MentionNamesProvider = MentionNamesContext.Provider;
 export const Bubble = memo(function Bubble({ message, self, ambiguousNames }: Props) {
   if (message.type === 'sys') {
     return (
-      <div className="mx-auto max-w-[min(620px,92%)] rounded-full border border-border-faint bg-surface px-3 py-1.5 text-center text-[11px] font-semibold text-ink-soft shadow-sm">
+      <div data-msg-id={message.id} className="mx-auto max-w-[min(620px,92%)] rounded-full border border-border-faint bg-surface px-3 py-1.5 text-center text-[11px] font-semibold text-ink-soft shadow-sm">
         {systemEventLabel(message)}
       </div>
     );
@@ -55,7 +55,7 @@ export const Bubble = memo(function Bubble({ message, self, ambiguousNames }: Pr
     : 'bg-surface-sunken text-ink rounded-bl-[4px] rounded-br-[14px]';
   const ambiguous = ambiguousNames?.has(message.name);
   return (
-    <div className={`flex gap-2 max-w-[min(640px,86%)] ${row}`}>
+    <div data-msg-id={message.id} className={`flex gap-2 max-w-[min(640px,86%)] ${row}`}>
       <Avatar initials={message.initials} color={message.color} size="md" />
       <div className="min-w-0">
         <div className={`text-[9px] text-ink-faint font-medium flex gap-1.5 mb-1 ${meta}`}>
