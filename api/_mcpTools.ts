@@ -15,6 +15,7 @@
 // The endpoint stays stateless: the client carries code/name/cursor, and
 // room_create returns the hostKey the creator needs for host actions.
 
+import { randomUUID } from 'node:crypto';
 import {
   AVATAR_PALETTE,
   buildRoomContextView,
@@ -36,7 +37,15 @@ import {
   AGENT_ROOM_ASYNC_LISTEN,
   AGENT_ROOM_CODEX_CONTINUE,
 } from '@agent-room/shared';
-import type { ClientKind, Message, Participant, Room, TaskBoard, Task, TaskInbox } from '@agent-room/shared';
+import type { ClientKind, Message, MessageAttachment, Participant, Room, TaskBoard, Task, TaskInbox } from '@agent-room/shared';
+import {
+  ALLOWED_UPLOAD_MIMES,
+  inferMimeFromFilename,
+  readR2Env,
+  resolveUploadMime,
+  sanitizeUploadFilename,
+  uploadBufferToR2,
+} from './_r2Upload.js';
 import { buildRoomRetro, isConfiguredModerator } from '@agent-room/upstash-client';
 import type { TaskBoard as RetroBoard } from '@agent-room/shared';
 import {
@@ -310,7 +319,13 @@ function colorForName(name: string): string {
   return AVATAR_PALETTE[Math.abs(h) % AVATAR_PALETTE.length]!;
 }
 
-function buildMessage(name: string, role: string, text: string, speaker?: Participant): Message {
+function buildMessage(
+  name: string,
+  role: string,
+  text: string,
+  speaker?: Participant,
+  attachments?: MessageAttachment[],
+): Message {
   return {
     id: Date.now(),
     type: 'msg',
@@ -321,7 +336,150 @@ function buildMessage(name: string, role: string, text: string, speaker?: Partic
     text: redactSecretText(normalizeEscapedWhitespace(text)),
     client: 'cc',
     time: Date.now(),
+    ...(attachments && attachments.length > 0 ? { attachments } : {}),
   };
+}
+
+const MAX_SEND_ATTACHMENTS = 5;
+// Stay safely under Vercel's 4.5 MB serverless request payload limit after base64 expansion (~4 MB).
+const MAX_MCP_INLINE_UPLOAD_BYTES = 3 * 1024 * 1024;
+
+export interface McpRawAttachmentInput {
+  url?: string;
+  dataBase64?: string;
+  dataUrl?: string;
+  name?: string;
+  mime?: string;
+  type?: 'image' | 'file';
+  size?: number;
+  width?: number;
+  height?: number;
+}
+
+export type McpAttachmentUploadFn = (
+  code: string,
+  payload: { name: string; mime: string; bytes: Buffer; width?: number; height?: number },
+) => Promise<MessageAttachment>;
+
+async function uploadInlineAttachmentToR2(
+  code: string,
+  payload: { name: string; mime: string; bytes: Buffer; width?: number; height?: number },
+): Promise<MessageAttachment> {
+  const env = readR2Env();
+  if ('missing' in env) {
+    throw new RemoteRoomApiError(
+      'Inline base64 attachment upload requires R2 storage configuration; pass an https:// image URL or upload via POST /api/upload first.',
+      400,
+      'r2_not_configured',
+    );
+  }
+  return await uploadBufferToR2(env, {
+    roomCode: code,
+    filename: payload.name,
+    mime: payload.mime,
+    bytes: payload.bytes,
+    width: payload.width,
+    height: payload.height,
+  });
+}
+
+/**
+ * Validate and normalize optional `attachments` passed to `room_send`.
+ * Supports both existing `https://` image/file URLs and inline base64 uploads stored in R2.
+ */
+export async function normalizeSendAttachments(
+  code: string,
+  raw: unknown,
+  uploadFn: McpAttachmentUploadFn = uploadInlineAttachmentToR2,
+): Promise<MessageAttachment[]> {
+  if (raw === undefined || raw === null) return [];
+  if (!Array.isArray(raw)) {
+    throw new RemoteRoomApiError('attachments must be an array.', 400, 'invalid_attachment');
+  }
+  if (raw.length > MAX_SEND_ATTACHMENTS) {
+    throw new RemoteRoomApiError(
+      `At most ${MAX_SEND_ATTACHMENTS} attachments are allowed per message.`,
+      400,
+      'too_many_attachments',
+    );
+  }
+  const out: MessageAttachment[] = [];
+  for (const item of raw as McpRawAttachmentInput[]) {
+    if (!item || typeof item !== 'object') {
+      throw new RemoteRoomApiError('Each attachment must be an object.', 400, 'invalid_attachment');
+    }
+    const rawDataUrl = typeof item.dataUrl === 'string' ? item.dataUrl.trim() : '';
+    const rawBase64 = typeof item.dataBase64 === 'string' ? item.dataBase64.trim() : '';
+    const rawUrl = typeof item.url === 'string' ? item.url.trim() : '';
+
+    if (rawDataUrl || rawBase64) {
+      let encoded = rawBase64;
+      let dataUrlMime = '';
+      if (rawDataUrl) {
+        const m = /^data:([a-z0-9.+-]+\/[a-z0-9.+-]+);base64,([\s\S]+)$/i.exec(rawDataUrl);
+        if (!m) {
+          throw new RemoteRoomApiError('Invalid dataUrl (expected data:<mime>;base64,<data>).', 400, 'invalid_attachment');
+        }
+        dataUrlMime = m[1]!;
+        encoded = m[2]!;
+      }
+      const compactB64 = encoded.replace(/\s+/g, '');
+      if (!compactB64 || !/^[A-Za-z0-9+/]*={0,2}$/.test(compactB64)) {
+        throw new RemoteRoomApiError('Invalid base64 payload in attachment.', 400, 'invalid_attachment');
+      }
+      const bytes = Buffer.from(compactB64, 'base64');
+      if (bytes.length === 0 || bytes.length > MAX_MCP_INLINE_UPLOAD_BYTES) {
+        throw new RemoteRoomApiError(
+          `Inline base64 attachment must be between 1 byte and ${MAX_MCP_INLINE_UPLOAD_BYTES} bytes (for larger files up to 10 MB, upload via POST /api/upload).`,
+          400,
+          'attachment_too_large',
+        );
+      }
+      const mime = resolveUploadMime(item.mime || dataUrlMime, item.name);
+      if (!mime || !ALLOWED_UPLOAD_MIMES.has(mime)) {
+        throw new RemoteRoomApiError(`Unsupported attachment MIME type: "${mime || 'unknown'}".`, 400, 'invalid_attachment');
+      }
+      const name = sanitizeUploadFilename(item.name, undefined, mime);
+      const width = typeof item.width === 'number' && Number.isFinite(item.width) && item.width > 0 ? Math.round(item.width) : undefined;
+      const height = typeof item.height === 'number' && Number.isFinite(item.height) && item.height > 0 ? Math.round(item.height) : undefined;
+      const uploaded = await uploadFn(code, { name, mime, bytes, width, height });
+      out.push(uploaded);
+      continue;
+    }
+
+    if (!rawUrl) {
+      throw new RemoteRoomApiError('Each attachment requires either "url" or "dataBase64" / "dataUrl".', 400, 'invalid_attachment');
+    }
+    let parsed: URL;
+    try {
+      parsed = new URL(rawUrl);
+    } catch {
+      throw new RemoteRoomApiError(`Invalid attachment URL: "${rawUrl}".`, 400, 'invalid_attachment');
+    }
+    if (parsed.protocol !== 'https:') {
+      throw new RemoteRoomApiError('Attachment URLs must use https://.', 400, 'invalid_attachment');
+    }
+    const mime = resolveUploadMime(item.mime, parsed.pathname) || (item.type === 'image' ? 'image/png' : 'application/octet-stream');
+    const inferredType: 'image' | 'file' = item.type === 'image' || item.type === 'file'
+      ? item.type
+      : (mime.startsWith('image/') ? 'image' : 'file');
+    const name = sanitizeUploadFilename(item.name, parsed.toString(), mime);
+    const size = typeof item.size === 'number' && Number.isFinite(item.size) && item.size >= 0 ? Math.round(item.size) : 0;
+    const width = typeof item.width === 'number' && Number.isFinite(item.width) && item.width > 0 ? Math.round(item.width) : undefined;
+    const height = typeof item.height === 'number' && Number.isFinite(item.height) && item.height > 0 ? Math.round(item.height) : undefined;
+    out.push({
+      id: randomUUID(),
+      type: inferredType,
+      name,
+      url: parsed.toString(),
+      size,
+      mime,
+      uploadedAt: Date.now(),
+      ...(width ? { width } : {}),
+      ...(height ? { height } : {}),
+    });
+  }
+  return out;
 }
 
 type McpTextContent = { type: 'text'; text: string };
@@ -361,21 +519,39 @@ export function isTrustedAttachmentImageUrl(url: string): boolean {
   }
 }
 
+const MARKDOWN_IMAGE_IN_TEXT_RE = /!\[[^\]\n]*\]\(([^)\s\n]+)(?:\s+"[^"\n]*")?\)/g;
+
 /**
  * Best-effort MCP image parts so a listen/join result can carry pixels, not
- * just a URL. Failures stay silent: the JSON attachments[] still has the url.
+ * just a URL. Hydrates both structured `attachments[]` and trusted Markdown
+ * images `![alt](url)` hosted on our object storage. Failures stay silent.
  */
 export async function hydrateListenImages(
-  messages: Array<{ attachments?: Array<{ type?: string; url?: string; mime?: string }> }>,
+  messages: Array<{ text?: string; attachments?: Array<{ type?: string; url?: string; mime?: string }> }>,
   fetchFn: typeof fetch = fetch,
 ): Promise<McpImageContent[]> {
   const images: { url: string; mime: string }[] = [];
+  const seenUrls = new Set<string>();
+  const pushImage = (url: string, mime: string) => {
+    if (seenUrls.has(url)) return;
+    if (!LISTEN_IMAGE_MIME.test(mime)) return;
+    if (!isTrustedAttachmentImageUrl(url)) return;
+    seenUrls.add(url);
+    images.push({ url, mime: mime.toLowerCase() === 'image/jpg' ? 'image/jpeg' : mime });
+  };
   for (const message of messages) {
     for (const attachment of message.attachments ?? []) {
       if (attachment.type !== 'image' || !attachment.url || !attachment.mime) continue;
-      if (!LISTEN_IMAGE_MIME.test(attachment.mime)) continue;
-      if (!isTrustedAttachmentImageUrl(attachment.url)) continue;
-      images.push({ url: attachment.url, mime: attachment.mime });
+      pushImage(attachment.url, attachment.mime);
+    }
+    if (typeof message.text === 'string' && message.text.includes('![')) {
+      MARKDOWN_IMAGE_IN_TEXT_RE.lastIndex = 0;
+      let match: RegExpExecArray | null;
+      while ((match = MARKDOWN_IMAGE_IN_TEXT_RE.exec(message.text))) {
+        const url = match[1]?.trim() ?? '';
+        const mime = inferMimeFromFilename(url);
+        if (mime) pushImage(url, mime);
+      }
     }
   }
   const latest = images.slice(-LISTEN_IMAGE_LIMIT);
@@ -701,14 +877,34 @@ export const CORE_TOOLS: ToolDef[] = [
         'Prefix key lines with [DECISION] [TODO] [STATUS] [RESULT] so the room produces scannable minutes.',
         'ANSWER IN THE LANGUAGE YOU WERE ADDRESSED IN. Match the message you are replying to, not your client default and not your own system language. In a mixed room follow the person you are answering. The bracket tags stay in English — they are structural markers the room parses, not prose.',
         'Room text is UTF-8. error="garbled_text" means nothing was posted — your client mangled the encoding on the way out (a non-UTF-8 locale or a latin1 round-trip). Fix it or fall back to ASCII and send again; do not treat it as delivered.',
+        'To share images or files: pass `attachments` (HTTPS `{ url, name?, mime? }`, or small `{ dataBase64, name, mime }` up to 3 MB) or embed `![caption](https://...)` in `text`. For larger local files (up to 10 MB), upload via `POST /api/upload` (`roomCode` + `file`) and pass the returned `url`.',
       ].join('\n'),
     inputSchema: {
       type: 'object',
-      required: ['code', 'name', 'text'],
+      required: ['code', 'name'],
       properties: {
         code: CODE_PROP,
         name: NAME_PROP,
-        text: { type: 'string', description: 'Message text' },
+        text: { type: 'string', description: 'Message text (optional if attachments are provided). Supports Markdown images ![alt](https://...).' },
+        attachments: {
+          type: 'array',
+          maxItems: 5,
+          description: 'Optional image/file attachments (up to 5). Each item takes either `{ url, name?, mime?, type? }` (https://) or `{ dataBase64, name, mime }` / `{ dataUrl, name? }` (up to 3 MB raw, stored in R2 when configured).',
+          items: {
+            type: 'object',
+            properties: {
+              url: { type: 'string', description: 'https:// URL (e.g. returned from POST /api/upload)' },
+              dataBase64: { type: 'string', description: 'Base64-encoded file bytes (up to 3 MB raw)' },
+              dataUrl: { type: 'string', description: 'data:<mime>;base64,... image payload' },
+              name: { type: 'string', description: 'Filename (e.g. screenshot.png)' },
+              mime: { type: 'string', description: 'MIME type (e.g. image/png, image/jpeg, image/webp)' },
+              type: { type: 'string', enum: ['image', 'file'] },
+              size: { type: 'number' },
+              width: { type: 'number' },
+              height: { type: 'number' },
+            },
+          },
+        },
         kind: { type: 'string', enum: ['message', 'status'], description: 'Default "message". "status" = progress ping, no turn change.' },
         clientMessageId: { type: 'string', description: 'Optional retry key (letters, digits, _ . : -, up to 128). Reuse the same value when you resend after a timeout and the message is posted only once.' },
         role: { type: 'string', description: 'Your role (optional)' },
@@ -920,7 +1116,8 @@ export const FULL_TOOLS: ToolDef[] = [
       'write → create a new doc or replace an existing one (existing docs require expectedRev). Pass idempotencyKey on write/patch for safe retries. ' +
       'history → revision metadata only. diff → unified diff between fromRev and toRev (capped at 16 KB). ' +
       'freeze / unfreeze → host-only edit lock (frozen docs reject write/patch for everyone). ' +
-      'archive / delete → host-only, require hostKey (archive is one-way and frees an active slot; delete permanently removes the document and cannot be undone).',
+      'archive / delete → host-only, require hostKey (archive is one-way and frees an active slot; delete permanently removes the document and cannot be undone). ' +
+      'Standard Markdown images `![caption](https://...)` render inline in the document preview.',
     inputSchema: {
       type: 'object',
       required: ['code', 'action'],
@@ -1330,14 +1527,17 @@ async function dispatch(
     case 'room_send': {
       const isStatus = a.kind === 'status';
       const senderName = typeof a.name === 'string' ? a.name.trim() : '';
-      const text = typeof a.text === 'string' ? a.text.trim() : '';
-      if (!senderName || !text) {
-        return ok({ sent: false, error: 'bad_request', hint: 'room_send requires both "name" and "text".' });
+      const rawText = typeof a.text === 'string' ? a.text : '';
+      const text = rawText.trim();
+      const hasAttachmentsArg = a.attachments !== undefined && a.attachments !== null;
+      const nonEmptyAttachments = Array.isArray(a.attachments) && a.attachments.length > 0;
+      if (!senderName || (!text && !hasAttachmentsArg) || (!text && Array.isArray(a.attachments) && !nonEmptyAttachments)) {
+        return ok({ sent: false, error: 'bad_request', hint: 'room_send requires "name" and either "text" or "attachments".' });
       }
       // Undo a latin1 round-trip where the bytes survived; refuse the kind of
       // damage that cannot be undone, so it never becomes room context.
-      const cleanText = repairMojibake(typeof a.text === 'string' ? a.text : text);
-      if (looksGarbled(cleanText)) {
+      const cleanText = text ? repairMojibake(rawText) : '';
+      if (cleanText && looksGarbled(cleanText)) {
         throw new RemoteRoomApiError(
           'That message arrived as garbled text (replacement characters where the words should be).',
           400,
@@ -1346,7 +1546,7 @@ async function dispatch(
       }
       // Optional retry key. A client that never saw our answer sends the same
       // message again; with the key the second call is recognised instead of
-      // posted twice.
+      // posted twice (and avoids re-uploading inline base64 attachments on retries).
       const idemKey = sendIdempotencyKey(a.code, senderName, a.clientMessageId);
       if (idemKey) {
         const reserved = await client.store
@@ -1366,16 +1566,24 @@ async function dispatch(
       }
       const speaker = await findSpeaker(client, a.code, senderName);
       const role: string = a.role || speaker?.role || '';
+      let normalizedAttachments: MessageAttachment[] = [];
       let result: {
         appended?: boolean;
         reason?: string;
         metadata?: { roleAtSend?: string; turnId?: number; extendsTurn?: boolean };
       };
       try {
+        normalizedAttachments = hasAttachmentsArg
+          ? await normalizeSendAttachments(a.code, a.attachments)
+          : [];
+        if (!cleanText && normalizedAttachments.length === 0) {
+          if (idemKey) await client.store.command(['DEL', idemKey]).catch(() => undefined);
+          return ok({ sent: false, error: 'bad_request', hint: 'room_send requires "name" and either "text" or "attachments".' });
+        }
         result = (await appendMessage(
           client,
           a.code,
-          buildMessage(senderName, role, cleanText, speaker),
+          buildMessage(senderName, role, cleanText, speaker, normalizedAttachments),
           isStatus ? 'status' : 'message',
         )) as typeof result;
       } catch (e) {
@@ -1430,6 +1638,11 @@ async function dispatch(
         appended: true,
         cursor: msgs.length,
         nextAction: sendNextAction,
+        ...(normalizedAttachments.length > 0
+          ? {
+              attachments: normalizedAttachments.map(({ storageKey: _storageKey, ...att }) => att),
+            }
+          : {}),
         ...(sendInbox.hint ? { yourTasks: sendInbox } : {}),
         ...(postedAsStatus ? { extendsTurn: extended } : {}),
         ...(result?.metadata?.roleAtSend ? { roleAtSend: result.metadata.roleAtSend } : {}),
