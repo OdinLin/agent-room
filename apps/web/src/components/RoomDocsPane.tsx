@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type ClipboardEvent } from 'react';
 import {
   MAX_DOC_BYTES,
   MAX_DOC_SUMMARY_LEN,
@@ -11,12 +11,14 @@ import {
 import type { DocConflictInfo, DocDiffPayload, RoomDocsController } from '../hooks/useRoomDocs.js';
 import { MarkdownBody } from './Bubble.js';
 import { copyText } from '../lib/copy.js';
+import { uploadAttachment } from '../lib/upload.js';
 import { showToast } from './Toast.js';
 import {
   canEditDoc,
   docStatusBadge,
   formatDocBytes,
   formatDocUpdatedAgo,
+  insertMarkdownImageAtSelection,
   parseUnifiedDiff,
   resolveDiffPair,
   validateDocDraft,
@@ -24,6 +26,8 @@ import {
 
 interface Props {
   roomDocs: RoomDocsController;
+  /** Room code used to upload inline Markdown images via `/api/upload` while editing. */
+  roomCode?: string;
   isHost: boolean;
   ended: boolean;
   canSpeak: boolean;
@@ -31,7 +35,7 @@ interface Props {
   compact?: boolean;
 }
 
-export function RoomDocsPane({ roomDocs, isHost, ended, canSpeak, compact = false }: Props) {
+export function RoomDocsPane({ roomDocs, roomCode, isHost, ended, canSpeak, compact = false }: Props) {
   const {
     docs,
     loaded,
@@ -69,6 +73,9 @@ export function RoomDocsPane({ roomDocs, isHost, ended, canSpeak, compact = fals
   const [editSummary, setEditSummary] = useState('');
   const [editError, setEditError] = useState<string | null>(null);
   const [conflict, setConflict] = useState<DocConflictInfo | null>(null);
+  const [imageUploading, setImageUploading] = useState(false);
+  const editTextareaRef = useRef<HTMLTextAreaElement>(null);
+  const imageInputRef = useRef<HTMLInputElement>(null);
 
   // Outline & History/Diff drawers
   const [outlineOpen, setOutlineOpen] = useState(!compact);
@@ -252,6 +259,56 @@ export function RoomDocsPane({ roomDocs, isHost, ended, canSpeak, compact = fals
     }
     setCreating(false);
     showToast(`Created "${res.doc?.slug ?? check.slug}"`);
+  }
+
+  async function handleInsertImageFile(file: File) {
+    if (!roomCode || !editorCanSave || imageUploading) return;
+    if (!file.type.startsWith('image/')) {
+      setEditError(`Only image files can be inserted into documents (got "${file.type || file.name}").`);
+      return;
+    }
+    const ta = editTextareaRef.current;
+    const selStart = ta?.selectionStart ?? editContent.length;
+    const selEnd = ta?.selectionEnd ?? selStart;
+    const targetSlug = editSlug;
+    setImageUploading(true);
+    setEditError(null);
+    try {
+      const attachment = await uploadAttachment(file, roomCode);
+      setEditContent(prev => {
+        if (targetSlug && editSlug !== targetSlug) return prev;
+        const { nextContent, nextCaret } = insertMarkdownImageAtSelection(
+          prev,
+          selStart,
+          selEnd,
+          attachment.name,
+          attachment.url,
+        );
+        requestAnimationFrame(() => {
+          const el = editTextareaRef.current;
+          if (!el) return;
+          el.focus();
+          try { el.setSelectionRange(nextCaret, nextCaret); } catch { /* ignore */ }
+        });
+        return nextContent;
+      });
+      showToast(`Inserted image "${attachment.name}"`);
+    } catch (err) {
+      setEditError(err instanceof Error ? err.message : 'Image upload failed.');
+    } finally {
+      setImageUploading(false);
+    }
+  }
+
+  function handleEditorPaste(e: ClipboardEvent<HTMLTextAreaElement>) {
+    if (!roomCode || !editorCanSave || imageUploading) return;
+    const items = Array.from(e.clipboardData?.items ?? []);
+    const imgItem = items.find(item => item.kind === 'file' && item.type.startsWith('image/'));
+    if (!imgItem) return;
+    const file = imgItem.getAsFile();
+    if (!file) return;
+    e.preventDefault();
+    void handleInsertImageFile(file);
   }
 
   const submitSave = useCallback(async (overrideExpectedRev?: number) => {
@@ -935,14 +992,40 @@ export function RoomDocsPane({ roomDocs, isHost, ended, canSpeak, compact = fals
                   placeholder="Document title"
                   className="h-8 min-w-[180px] flex-1 rounded-lg border border-line bg-paper px-2.5 text-[13px] font-semibold text-ink outline-none focus:border-accent focus:ring-2 focus:ring-accent-tint"
                 />
+                {roomCode && editorCanSave && (
+                  <>
+                    <input
+                      ref={imageInputRef}
+                      type="file"
+                      accept="image/png,image/jpeg,image/webp,image/gif,image/svg+xml"
+                      className="hidden"
+                      onChange={e => {
+                        const file = e.target.files?.[0];
+                        e.target.value = '';
+                        if (file) void handleInsertImageFile(file);
+                      }}
+                    />
+                    <button
+                      type="button"
+                      disabled={imageUploading || busy}
+                      onClick={() => imageInputRef.current?.click()}
+                      title="Upload an image and insert Markdown at cursor (or paste a screenshot)"
+                      className="h-8 rounded-lg border border-line bg-paper px-2.5 text-[11.5px] font-semibold text-ink-muted transition hover:border-line-strong hover:text-ink disabled:cursor-not-allowed disabled:opacity-50"
+                    >
+                      {imageUploading ? 'Uploading…' : 'Insert image'}
+                    </button>
+                  </>
+                )}
                 <span className={`font-mono text-[11px] ${editBytes > MAX_DOC_BYTES ? 'font-semibold text-rose-600' : 'text-ink-faint'}`}>
                   {formatDocBytes(editBytes)} / {formatDocBytes(MAX_DOC_BYTES)}
                 </span>
               </div>
 
               <textarea
+                ref={editTextareaRef}
                 value={editContent}
                 onChange={e => setEditContent(e.target.value)}
+                onPaste={handleEditorPaste}
                 aria-label="Markdown document content"
                 spellCheck={false}
                 className="min-h-[260px] flex-1 w-full resize-none rounded-xl border border-line bg-paper p-3 font-mono text-[12.5px] leading-relaxed text-ink outline-none focus:border-accent focus:ring-2 focus:ring-accent-tint"

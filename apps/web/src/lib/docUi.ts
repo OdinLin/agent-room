@@ -169,3 +169,29 @@ export function validateDocDraft(input: {
     byteLength,
   };
 }
+
+/**
+ * Insert a Markdown image snippet `![alt](url)` cleanly at `[start, end]` in a
+ * document editor textarea, returning the updated text and next caret offset.
+ */
+export function insertMarkdownImageAtSelection(
+  content: string,
+  start: number,
+  end: number,
+  alt: string,
+  url: string,
+): { nextContent: string; nextCaret: number } {
+  const safeStart = Math.max(0, Math.min(start, content.length));
+  const safeEnd = Math.max(safeStart, Math.min(end, content.length));
+  const cleanAlt = alt.replace(/[\r\n[\]]+/g, ' ').replace(/\s+/g, ' ').trim() || 'image';
+  const snippet = `![${cleanAlt}](${url.trim()})`;
+  const before = content.slice(0, safeStart);
+  const after = content.slice(safeEnd);
+  const leadingBreak = before.length > 0 && !before.endsWith('\n') ? '\n\n' : '';
+  const trailingBreak = after.length > 0 && !after.startsWith('\n') ? '\n\n' : '';
+  const inserted = `${leadingBreak}${snippet}${trailingBreak}`;
+  return {
+    nextContent: `${before}${inserted}${after}`,
+    nextCaret: before.length + leadingBreak.length + snippet.length,
+  };
+}

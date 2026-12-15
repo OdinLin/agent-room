@@ -7,7 +7,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
 import type { Message } from '@agent-room/shared';
 import { extractDocOutline } from '@agent-room/shared';
-import { Bubble, MarkdownBody, MentionNamesProvider, ambiguousParticipantNames, countBubbleMatches } from './Bubble.js';
+import { Bubble, MarkdownBody, MentionNamesProvider, ambiguousParticipantNames, countBubbleMatches, isSafeMarkdownImageUrl } from './Bubble.js';
 
 const message = {
   id: 1, type: 'msg', name: 'Robin', initials: 'RO', color: '#111', role: 'host', text: 'Hello **room**', client: 'web', time: 0,
@@ -141,6 +141,71 @@ describe('MarkdownBody (docMode)', () => {
     expect(html).toContain('literal \\n stays escaped');
     expect(html).toContain('<hr');
     expect(html).toContain('<table');
+  });
+
+  it('renders HTTPS and /attachments/ Markdown images with no-referrer and blocks unsafe schemes', () => {
+    expect(isSafeMarkdownImageUrl('https://cdn.example.com/shot.png')).toBe(true);
+    expect(isSafeMarkdownImageUrl('/attachments/rooms/ABC-DEF-GHJ/u1/shot.png')).toBe(true);
+    expect(isSafeMarkdownImageUrl('/attachments/../secret.png')).toBe(false);
+    expect(isSafeMarkdownImageUrl('http://insecure.example.com/shot.png')).toBe(false);
+    expect(isSafeMarkdownImageUrl('javascript:alert(1)')).toBe(false);
+    expect(isSafeMarkdownImageUrl('data:image/svg+xml,<svg/>')).toBe(false);
+
+    const doc = [
+      'Screenshot: ![UI card](https://cdn.example.com/card.png "Card Preview")',
+      'Literal code: `![not-img](https://cdn.example.com/code.png)`',
+      'Blocked: ![xss](javascript:alert(1)) and ![http](http://plain.example.com/a.png)',
+    ].join('\n\n');
+
+    const html = renderToStaticMarkup(createElement(MarkdownBody, { text: doc, docMode: true }));
+    expect(html).toContain('data-markdown-image="true"');
+    expect(html).toContain('src="https://cdn.example.com/card.png"');
+    expect(html).toContain('alt="Card Preview"');
+    expect(html).toContain('referrerPolicy="no-referrer"');
+    expect(html).toMatch(/<code[^>]*>!\[not-img\]\(https:\/\/cdn\.example\.com\/code\.png\)<\/code>/);
+    expect(html).not.toContain('src="javascript:');
+    expect(html).not.toContain('src="http://plain.example.com');
+  });
+
+  it('keeps countBubbleMatches strictly 1:1 with rendered search marks when Markdown images are present', () => {
+    const imgMsg = {
+      ...message,
+      text: 'See ![Deploy diagram](https://cdn.example.com/deploy.png) and deploy status',
+    } as Message;
+    const expected = countBubbleMatches(imgMsg, 'deploy');
+    expect(expected).toBe(2);
+
+    const html = renderToStaticMarkup(createElement(Bubble, {
+      message: imgMsg,
+      self: false,
+      layout: 'row',
+      highlightQuery: 'deploy',
+      activeLocalHitIndex: 0,
+    }));
+    expect((html.match(/data-search-hit="true"/g) ?? []).length).toBe(expected);
+    expect((html.match(/data-search-active="true"/g) ?? []).length).toBe(1);
+    expect(html).toContain('data-image-preview-trigger="true"');
+  });
+
+  it('renders lightbox preview triggers on uploaded image attachments', () => {
+    const withAttachment = {
+      ...message,
+      attachments: [
+        {
+          id: 'att-1',
+          type: 'image' as const,
+          name: 'mockup.png',
+          url: 'https://cdn.example.com/mockup.png',
+          size: 2048,
+          mime: 'image/png',
+          uploadedAt: 0,
+        },
+      ],
+    } as Message;
+    const html = renderToStaticMarkup(createElement(Bubble, { message: withAttachment, self: false, layout: 'row' }));
+    expect(html).toContain('data-image-preview-trigger="true"');
+    expect(html).toContain('src="https://cdn.example.com/mockup.png"');
+    expect(html).toContain('Download');
   });
 });
 

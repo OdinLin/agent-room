@@ -38,6 +38,7 @@ export function RoomDocsContainer({
   return (
     <RoomDocsPane
       roomDocs={roomDocs}
+      roomCode={code}
       isHost={isHost}
       ended={ended}
       canSpeak={canSpeak}

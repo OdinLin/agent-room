@@ -5,6 +5,7 @@ import {
   docStatusBadge,
   formatDocBytes,
   formatDocUpdatedAgo,
+  insertMarkdownImageAtSelection,
   parseUnifiedDiff,
   resolveDiffPair,
   resolveSelectedDocSlug,
@@ -92,5 +93,14 @@ describe('docUi helpers', () => {
     expect(validateDocDraft({ slug: 'ok', content: 'x'.repeat(MAX_DOC_BYTES + 1) }).ok).toBe(false);
     expect(validateDocDraft({ slug: 'ok', title: 't'.repeat(MAX_DOC_TITLE_LEN + 1), content: 'ok' }).ok).toBe(false);
     expect(validateDocDraft({ slug: 'ok', summary: 's'.repeat(MAX_DOC_SUMMARY_LEN + 1), content: 'ok' }).ok).toBe(false);
+  });
+
+  it('inserts Markdown image snippets cleanly at cursor while sanitizing alt text', () => {
+    const empty = insertMarkdownImageAtSelection('', 0, 0, 'shot.png', 'https://cdn.example.com/shot.png');
+    expect(empty.nextContent).toBe('![shot.png](https://cdn.example.com/shot.png)');
+    expect(empty.nextCaret).toBe(empty.nextContent.length);
+
+    const mid = insertMarkdownImageAtSelection('# Spec\nDetails', 6, 6, 'UI [v2]\ncheck', 'https://cdn.example.com/ui.png');
+    expect(mid.nextContent).toBe('# Spec\n\n![UI v2 check](https://cdn.example.com/ui.png)\nDetails');
   });
 });

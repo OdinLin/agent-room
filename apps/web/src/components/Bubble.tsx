@@ -1,5 +1,5 @@
 import { Avatar } from './Avatar.js';
-import { createContext, memo, useContext, useMemo, useState, type ReactNode } from 'react';
+import { createContext, lazy, memo, Suspense, useContext, useMemo, useState, type ReactNode } from 'react';
 import type { Message, MessageAttachment } from '@agent-room/shared';
 import { normalizeEscapedWhitespace, repairMojibake } from '@agent-room/shared';
 import { mentionTokenSource } from '../lib/mentions.js';
@@ -7,6 +7,10 @@ import { copyText } from '../lib/copy.js';
 import { buildMessagePermalink } from '../lib/messageLinks.js';
 import { bubbleMaxWidthClass, type ChatWidthMode } from '../lib/roomLayoutPrefs.js';
 import { countTextMatches, splitTextByQuery } from '../lib/chatSearch.js';
+
+const LazyImageLightbox = lazy(() =>
+  import('./ImageLightbox.js').then(mod => ({ default: mod.ImageLightbox })),
+);
 
 interface Props {
   message: Message;
@@ -32,6 +36,31 @@ interface Props {
   layout?: 'bubble' | 'row';
   // True when this message @mentions the viewer; row layout tints it amber.
   mentioned?: boolean;
+}
+
+interface PreviewImageState {
+  src: string;
+  alt?: string;
+  filename?: string;
+}
+
+/**
+ * Permit only HTTPS URLs or traversal-free same-origin `/attachments/...` paths
+ * for inline Markdown images so mixed-content `http:`, `javascript:`, and `data:`
+ * URIs never render as `<img>`.
+ */
+export function isSafeMarkdownImageUrl(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed) return false;
+  if (trimmed.startsWith('/attachments/')) {
+    return !trimmed.includes('..') && !/[\s<>"'`\\]/.test(trimmed);
+  }
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.protocol === 'https:';
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -73,21 +102,35 @@ export const Bubble = memo(function Bubble({
   layout = 'bubble',
   mentioned = false,
 }: Props) {
+  const [previewImage, setPreviewImage] = useState<PreviewImageState | null>(null);
   const anchorId = seq ? `msg-seq-${seq}` : undefined;
   if (layout === 'row') {
     return (
-      <MessageRowView
-        message={message}
-        seq={seq}
-        roomCode={roomCode}
-        highlighted={highlighted}
-        highlightQuery={highlightQuery}
-        activeLocalHitIndex={activeLocalHitIndex}
-        ambiguous={Boolean(ambiguousNames?.has(message.name))}
-        mentioned={mentioned}
-        self={Boolean(self)}
-        anchorId={anchorId}
-      />
+      <>
+        <MessageRowView
+          message={message}
+          seq={seq}
+          roomCode={roomCode}
+          highlighted={highlighted}
+          highlightQuery={highlightQuery}
+          activeLocalHitIndex={activeLocalHitIndex}
+          ambiguous={Boolean(ambiguousNames?.has(message.name))}
+          mentioned={mentioned}
+          self={Boolean(self)}
+          anchorId={anchorId}
+          onPreviewImage={setPreviewImage}
+        />
+        {previewImage && (
+          <Suspense fallback={null}>
+            <LazyImageLightbox
+              src={previewImage.src}
+              alt={previewImage.alt}
+              filename={previewImage.filename}
+              onClose={() => setPreviewImage(null)}
+            />
+          </Suspense>
+        )}
+      </>
     );
   }
   if (message.type === 'sys') {
@@ -169,11 +212,24 @@ export const Bubble = memo(function Bubble({
               text={message.text}
               highlightQuery={highlightQuery}
               activeLocalHitIndex={activeLocalHitIndex}
+              onPreviewImage={setPreviewImage}
             />
           )}
-          {message.attachments?.length ? <AttachmentList attachments={message.attachments} /> : null}
+          {message.attachments?.length ? (
+            <AttachmentList attachments={message.attachments} onPreviewImage={setPreviewImage} />
+          ) : null}
         </div>
       </div>
+      {previewImage && (
+        <Suspense fallback={null}>
+          <LazyImageLightbox
+            src={previewImage.src}
+            alt={previewImage.alt}
+            filename={previewImage.filename}
+            onClose={() => setPreviewImage(null)}
+          />
+        </Suspense>
+      )}
     </div>
   );
 });
@@ -198,6 +254,7 @@ function MessageRowView({
   mentioned,
   self,
   anchorId,
+  onPreviewImage,
 }: {
   message: Message;
   seq?: number;
@@ -209,6 +266,7 @@ function MessageRowView({
   mentioned: boolean;
   self: boolean;
   anchorId?: string;
+  onPreviewImage?: (img: PreviewImageState) => void;
 }) {
   if (message.type === 'sys') {
     const cursor: HighlightCursor = { next: 0, active: activeLocalHitIndex };
@@ -312,9 +370,12 @@ function MessageRowView({
               text={message.text}
               highlightQuery={highlightQuery}
               activeLocalHitIndex={activeLocalHitIndex}
+              onPreviewImage={onPreviewImage}
             />
           )}
-          {message.attachments?.length ? <AttachmentList attachments={message.attachments} /> : null}
+          {message.attachments?.length ? (
+            <AttachmentList attachments={message.attachments} onPreviewImage={onPreviewImage} />
+          ) : null}
         </div>
       </div>
     </div>
@@ -339,32 +400,133 @@ function systemEventLabel(message: Message): string {
   return message.text;
 }
 
-function AttachmentList({ attachments }: { attachments: MessageAttachment[] }) {
+function AttachmentList({
+  attachments,
+  onPreviewImage,
+}: {
+  attachments: MessageAttachment[];
+  onPreviewImage?: (img: PreviewImageState) => void;
+}) {
   return (
     <div className="mt-2 space-y-2">
       {attachments.map(attachment => (
         attachment.type === 'image'
-          ? <ImageAttachment key={attachment.id} attachment={attachment} />
+          ? <ImageAttachment key={attachment.id} attachment={attachment} onPreviewImage={onPreviewImage} />
           : <FileAttachment key={attachment.id} attachment={attachment} />
       ))}
     </div>
   );
 }
 
-function ImageAttachment({ attachment }: { attachment: MessageAttachment }) {
+function ImageAttachment({
+  attachment,
+  onPreviewImage,
+}: {
+  attachment: MessageAttachment;
+  onPreviewImage?: (img: PreviewImageState) => void;
+}) {
   return (
     <div className="overflow-hidden rounded-lg border border-black/10 bg-black/5">
-      <a href={attachment.url} target="_blank" rel="noreferrer" className="block">
-        <img src={attachment.url} alt={attachment.name} className="max-h-64 w-full object-contain" />
-      </a>
+      <button
+        type="button"
+        data-image-preview-trigger="true"
+        onClick={() => onPreviewImage?.({ src: attachment.url, alt: attachment.name, filename: attachment.name })}
+        title="Click to zoom image"
+        className="group/img relative block w-full cursor-zoom-in bg-white/60 text-left outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-accent"
+      >
+        <img
+          src={attachment.url}
+          alt={attachment.name}
+          loading="lazy"
+          className="max-h-72 w-full object-contain transition group-hover/img:opacity-95"
+        />
+        <span className="pointer-events-none absolute right-2 top-2 rounded-md bg-slate-900/75 px-1.5 py-0.5 text-[10px] font-medium text-white opacity-0 transition group-hover/img:opacity-100">
+          Zoom
+        </span>
+      </button>
       <div className="flex items-center justify-between gap-2 border-t border-black/10 px-2 py-1.5 text-[10px]">
         <div className="min-w-0">
           <div className="truncate font-semibold">{attachment.name}</div>
-          <div className="opacity-60">{formatBytes(attachment.size)} · {fileTypeLabel(attachment)}</div>
+          <div className="opacity-60">
+            {attachment.size > 0 ? `${formatBytes(attachment.size)} · ` : ''}
+            {fileTypeLabel(attachment)}
+          </div>
         </div>
         <AttachmentActions attachment={attachment} />
       </div>
     </div>
+  );
+}
+
+function InlineMarkdownImage({
+  src,
+  alt,
+  title,
+  highlightQuery,
+  cursor,
+  onPreviewImage,
+}: {
+  src: string;
+  alt: string;
+  title?: string;
+  highlightQuery: string;
+  cursor: HighlightCursor;
+  onPreviewImage?: (img: PreviewImageState) => void;
+}) {
+  const [broken, setBroken] = useState(false);
+  const caption = (title || alt || '').trim();
+  const captionNode = caption
+    ? renderHighlightedPlain(caption, highlightQuery, `mdimg-${src.slice(-12)}`, cursor)
+    : 'Image';
+
+  if (broken) {
+    return (
+      <a
+        href={src}
+        target="_blank"
+        rel="noopener noreferrer"
+        className="my-1 inline-flex max-w-full items-center gap-1.5 rounded-lg border border-line bg-paper px-2.5 py-1.5 text-[11px] font-medium text-ink-muted hover:border-accent/40 hover:text-accent"
+      >
+        <span className="truncate">{captionNode}</span>
+        <span className="shrink-0 text-[10px] text-ink-faint">(open image)</span>
+      </a>
+    );
+  }
+
+  return (
+    <span className="my-1.5 block w-fit max-w-full overflow-hidden rounded-lg border border-line bg-paper shadow-xs">
+      <button
+        type="button"
+        data-markdown-image="true"
+        data-image-preview-trigger="true"
+        onClick={() => onPreviewImage?.({ src, alt: caption || 'Image' })}
+        title={caption ? `${caption} (click to zoom)` : 'Click to zoom image'}
+        className="group/mdimg relative block max-w-full cursor-zoom-in text-left outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-accent"
+      >
+        <img
+          src={src}
+          alt={caption || 'Image'}
+          loading="lazy"
+          referrerPolicy="no-referrer"
+          onError={() => setBroken(true)}
+          className="max-h-80 w-auto max-w-full object-contain transition group-hover/mdimg:opacity-95"
+        />
+        <span className="pointer-events-none absolute right-2 top-2 rounded-md bg-slate-900/75 px-1.5 py-0.5 text-[10px] font-medium text-white opacity-0 transition group-hover/mdimg:opacity-100">
+          Zoom
+        </span>
+      </button>
+      <span className="flex items-center justify-between gap-2 border-t border-line bg-paper-2/60 px-2.5 py-1 text-[10px] text-ink-muted">
+        <span className="min-w-0 truncate">{captionNode}</span>
+        <a
+          href={src}
+          target="_blank"
+          rel="noopener noreferrer"
+          className="shrink-0 font-semibold text-accent hover:underline"
+        >
+          Open
+        </a>
+      </span>
+    </span>
   );
 }
 
@@ -559,12 +721,14 @@ function MessageText({
   activeLocalHitIndex = -1,
   docMode = false,
   headingIdPrefix = 'doc-line-',
+  onPreviewImage,
 }: {
   text: string;
   highlightQuery?: string;
   activeLocalHitIndex?: number;
   docMode?: boolean;
   headingIdPrefix?: string;
+  onPreviewImage?: (img: PreviewImageState) => void;
 }) {
   // repairMojibake: messages stored before the send path repaired a latin1
   // round-trip still render as the text their author meant. In docMode we keep
@@ -604,7 +768,7 @@ function MessageText({
           return (
             <ListTag key={index} className={`${ordered ? 'list-decimal' : 'list-disc'} pl-5 space-y-1`}>
               {block.items.map((item, itemIndex) => (
-                <li key={itemIndex}>{renderInline(item.replace(/^(\d+[.)]|[-*•])\s+/, ''), mentionNames, highlightQuery, cursor)}</li>
+                <li key={itemIndex}>{renderInline(item.replace(/^(\d+[.)]|[-*•])\s+/, ''), mentionNames, highlightQuery, cursor, onPreviewImage)}</li>
               ))}
             </ListTag>
           );
@@ -616,7 +780,7 @@ function MessageText({
               key={index}
               className="border-l-2 border-accent/50 bg-paper-2/70 px-3 py-1.5 text-[13px] text-ink-muted whitespace-pre-wrap rounded-r-md"
             >
-              {renderInline(block.text, mentionNames, highlightQuery, cursor)}
+              {renderInline(block.text, mentionNames, highlightQuery, cursor, onPreviewImage)}
             </blockquote>
           );
         }
@@ -639,13 +803,13 @@ function MessageText({
                   : 'text-[13px] font-semibold text-ink-muted pt-1 scroll-mt-3';
             return (
               <HeadingTag key={index} id={headingId} data-doc-line={block.line} className={cls}>
-                {renderInline(block.text, mentionNames, highlightQuery, cursor)}
+                {renderInline(block.text, mentionNames, highlightQuery, cursor, onPreviewImage)}
               </HeadingTag>
             );
           }
           return (
             <div key={index} className="font-semibold text-[13px] text-current">
-              {renderInline(block.text.replace(/^#{1,3}\s*/, ''), mentionNames, highlightQuery, cursor)}
+              {renderInline(block.text.replace(/^#{1,3}\s*/, ''), mentionNames, highlightQuery, cursor, onPreviewImage)}
             </div>
           );
         }
@@ -658,7 +822,7 @@ function MessageText({
                   <tr>
                     {block.header.map((cell, cellIndex) => (
                       <th key={cellIndex} scope="col" className="px-3 py-1.5 text-left font-semibold whitespace-nowrap">
-                        {renderInline(cell, mentionNames, highlightQuery, cursor)}
+                        {renderInline(cell, mentionNames, highlightQuery, cursor, onPreviewImage)}
                       </th>
                     ))}
                   </tr>
@@ -668,7 +832,7 @@ function MessageText({
                     <tr key={rowIndex} className={rowIndex < block.rows.length - 1 ? 'border-b border-current/10' : ''}>
                       {row.map((cell, cellIndex) => (
                         <td key={cellIndex} className="px-3 py-1.5 align-top">
-                          {renderInline(cell, mentionNames, highlightQuery, cursor)}
+                          {renderInline(cell, mentionNames, highlightQuery, cursor, onPreviewImage)}
                         </td>
                       ))}
                     </tr>
@@ -681,7 +845,7 @@ function MessageText({
 
         return (
           <p key={index} className="whitespace-pre-wrap">
-            {renderInline(block.text, mentionNames, highlightQuery, cursor)}
+            {renderInline(block.text, mentionNames, highlightQuery, cursor, onPreviewImage)}
           </p>
         );
       })}
@@ -702,7 +866,27 @@ export function MarkdownBody({
   docMode?: boolean;
   headingIdPrefix?: string;
 }) {
-  return <MessageText text={text} docMode={docMode} headingIdPrefix={headingIdPrefix} />;
+  const [previewImage, setPreviewImage] = useState<PreviewImageState | null>(null);
+  return (
+    <>
+      <MessageText
+        text={text}
+        docMode={docMode}
+        headingIdPrefix={headingIdPrefix}
+        onPreviewImage={setPreviewImage}
+      />
+      {previewImage && (
+        <Suspense fallback={null}>
+          <LazyImageLightbox
+            src={previewImage.src}
+            alt={previewImage.alt}
+            filename={previewImage.filename}
+            onClose={() => setPreviewImage(null)}
+          />
+        </Suspense>
+      )}
+    </>
+  );
 }
 
 type TextBlock =
@@ -932,7 +1116,8 @@ function inlinePatternFor(names: string): RegExp {
 }
 const ARTIFACT_SOURCE = /(\[(?:DECISION|TODO|STATUS|RESULT)\])/.source;
 const MENTION_PREFIX_SOURCE = /(^|[^\p{L}\p{N}_@.-])/u.source;
-const VALUE_SOURCE = /(`[^`]+`|\*\*[^*]+\*\*|https?:\/\/[^\s]+)/.source;
+const VALUE_SOURCE = /(`[^`]+`|!\[[^\]\n]*\]\([^)\s\n]+(?:\s+"[^"\n]*")?\)|\*\*[^*]+\*\*|https?:\/\/[^\s]+)/.source;
+const MARKDOWN_IMAGE_RE = /^!\[([^\]\n]*)\]\(([^)\s\n]+)(?:\s+"([^"\n]*)")?\)$/;
 const INLINE_PATTERNS = new Map<string, RegExp>();
 
 // Tag pills stay neutral; the kind is carried by a small dot in one of the
@@ -949,6 +1134,7 @@ type InlineToken =
   | { type: 'artifact'; kind: string }
   | { type: 'mention'; prefix: string; mention: string }
   | { type: 'code'; text: string }
+  | { type: 'image'; alt: string; src: string; title?: string }
   | { type: 'bold'; text: string }
   | { type: 'link'; href: string; trailing: string };
 
@@ -975,6 +1161,19 @@ function tokenizeInline(text: string, mentionNames = ''): InlineToken[] {
       tokens.push({ type: 'mention', prefix: mentionPrefix, mention });
     } else if (value.startsWith('`')) {
       tokens.push({ type: 'code', text: value.slice(1, -1) });
+    } else if (value.startsWith('![')) {
+      const imgMatch = MARKDOWN_IMAGE_RE.exec(value);
+      const src = imgMatch?.[2]?.trim() ?? '';
+      if (imgMatch && isSafeMarkdownImageUrl(src)) {
+        tokens.push({
+          type: 'image',
+          alt: imgMatch[1] ?? '',
+          src,
+          title: imgMatch[3] || undefined,
+        });
+      } else {
+        tokens.push({ type: 'plain', text: value });
+      }
     } else if (value.startsWith('**')) {
       tokens.push({ type: 'bold', text: value.slice(2, -2) });
     } else {
@@ -995,6 +1194,9 @@ function countInlineMatches(text: string, mentionNames: string, query: string): 
   for (const token of tokenizeInline(text, mentionNames)) {
     if (token.type === 'plain' || token.type === 'code' || token.type === 'bold') {
       total += countTextMatches(token.text, query);
+    } else if (token.type === 'image') {
+      const caption = (token.title || token.alt || '').trim();
+      if (caption) total += countTextMatches(caption, query);
     } else if (token.type === 'artifact') {
       total += countTextMatches(token.kind, query);
     } else if (token.type === 'mention') {
@@ -1013,6 +1215,7 @@ function renderInline(
   mentionNames = '',
   highlightQuery = '',
   cursor: HighlightCursor = { next: 0, active: -1 },
+  onPreviewImage?: (img: PreviewImageState) => void,
 ): ReactNode[] {
   const nodes: ReactNode[] = [];
   for (const token of tokenizeInline(text, mentionNames)) {
@@ -1050,6 +1253,18 @@ function renderInline(
         <code key={nodes.length} className="break-all rounded bg-black/10 px-1 py-0.5 text-[.92em]">
           {renderHighlightedPlain(token.text, highlightQuery, `code-${nodes.length}`, cursor)}
         </code>,
+      );
+    } else if (token.type === 'image') {
+      nodes.push(
+        <InlineMarkdownImage
+          key={nodes.length}
+          src={token.src}
+          alt={token.alt}
+          title={token.title}
+          highlightQuery={highlightQuery}
+          cursor={cursor}
+          onPreviewImage={onPreviewImage}
+        />,
       );
     } else if (token.type === 'bold') {
       nodes.push(
