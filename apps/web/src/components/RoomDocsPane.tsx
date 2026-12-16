@@ -76,6 +76,10 @@ export function RoomDocsPane({ roomDocs, roomCode, isHost, ended, canSpeak, comp
   const [imageUploading, setImageUploading] = useState(false);
   const editTextareaRef = useRef<HTMLTextAreaElement>(null);
   const imageInputRef = useRef<HTMLInputElement>(null);
+  const editSlugRef = useRef<string | null>(editSlug);
+  editSlugRef.current = editSlug;
+  const editContentRef = useRef<string>(editContent);
+  editContentRef.current = editContent;
 
   // Outline & History/Diff drawers
   const [outlineOpen, setOutlineOpen] = useState(!compact);
@@ -268,33 +272,38 @@ export function RoomDocsPane({ roomDocs, roomCode, isHost, ended, canSpeak, comp
       return;
     }
     const ta = editTextareaRef.current;
-    const selStart = ta?.selectionStart ?? editContent.length;
+    const selStart = ta?.selectionStart ?? editContentRef.current.length;
     const selEnd = ta?.selectionEnd ?? selStart;
-    const targetSlug = editSlug;
+    const targetSlug = editSlugRef.current;
+    if (!targetSlug) return;
     setImageUploading(true);
     setEditError(null);
     try {
       const attachment = await uploadAttachment(file, roomCode);
-      setEditContent(prev => {
-        if (targetSlug && editSlug !== targetSlug) return prev;
-        const { nextContent, nextCaret } = insertMarkdownImageAtSelection(
-          prev,
-          selStart,
-          selEnd,
-          attachment.name,
-          attachment.url,
-        );
-        requestAnimationFrame(() => {
-          const el = editTextareaRef.current;
-          if (!el) return;
-          el.focus();
-          try { el.setSelectionRange(nextCaret, nextCaret); } catch { /* ignore */ }
-        });
-        return nextContent;
+      // Bail out if the user closed the editor or switched to another doc while uploading.
+      if (editSlugRef.current !== targetSlug) return;
+      const latestTa = editTextareaRef.current;
+      const insertStart = latestTa ? latestTa.selectionStart : selStart;
+      const insertEnd = latestTa ? latestTa.selectionEnd : selEnd;
+      const { nextContent, nextCaret } = insertMarkdownImageAtSelection(
+        editContentRef.current,
+        insertStart,
+        insertEnd,
+        attachment.name,
+        attachment.url,
+      );
+      setEditContent(nextContent);
+      requestAnimationFrame(() => {
+        const el = editTextareaRef.current;
+        if (!el || editSlugRef.current !== targetSlug) return;
+        el.focus();
+        try { el.setSelectionRange(nextCaret, nextCaret); } catch { /* ignore */ }
       });
       showToast(`Inserted image "${attachment.name}"`);
     } catch (err) {
-      setEditError(err instanceof Error ? err.message : 'Image upload failed.');
+      if (editSlugRef.current === targetSlug) {
+        setEditError(err instanceof Error ? err.message : 'Image upload failed.');
+      }
     } finally {
       setImageUploading(false);
     }

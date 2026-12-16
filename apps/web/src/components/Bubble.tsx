@@ -45,16 +45,12 @@ interface PreviewImageState {
 }
 
 /**
- * Permit only HTTPS URLs or traversal-free same-origin `/attachments/...` paths
- * for inline Markdown images so mixed-content `http:`, `javascript:`, and `data:`
- * URIs never render as `<img>`.
+ * Permit only HTTPS URLs for inline Markdown images so mixed-content `http:`,
+ * `javascript:`, `data:`, and non-URL paths never render as `<img>`.
  */
 export function isSafeMarkdownImageUrl(raw: string): boolean {
   const trimmed = raw.trim();
   if (!trimmed) return false;
-  if (trimmed.startsWith('/attachments/')) {
-    return !trimmed.includes('..') && !/[\s<>"'`\\]/.test(trimmed);
-  }
   try {
     const parsed = new URL(trimmed);
     return parsed.protocol === 'https:';
@@ -438,6 +434,7 @@ function ImageAttachment({
           src={attachment.url}
           alt={attachment.name}
           loading="lazy"
+          referrerPolicy="no-referrer"
           className="max-h-72 w-full object-contain transition group-hover/img:opacity-95"
         />
         <span className="pointer-events-none absolute right-2 top-2 rounded-md bg-slate-900/75 px-1.5 py-0.5 text-[10px] font-medium text-white opacity-0 transition group-hover/img:opacity-100">

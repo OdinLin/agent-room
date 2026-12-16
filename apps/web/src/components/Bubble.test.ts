@@ -143,9 +143,9 @@ describe('MarkdownBody (docMode)', () => {
     expect(html).toContain('<table');
   });
 
-  it('renders HTTPS and /attachments/ Markdown images with no-referrer and blocks unsafe schemes', () => {
+  it('renders HTTPS Markdown images with no-referrer and blocks unsafe or relative schemes', () => {
     expect(isSafeMarkdownImageUrl('https://cdn.example.com/shot.png')).toBe(true);
-    expect(isSafeMarkdownImageUrl('/attachments/rooms/ABC-DEF-GHJ/u1/shot.png')).toBe(true);
+    expect(isSafeMarkdownImageUrl('/attachments/rooms/ABC-DEF-GHJ/u1/shot.png')).toBe(false);
     expect(isSafeMarkdownImageUrl('/attachments/../secret.png')).toBe(false);
     expect(isSafeMarkdownImageUrl('http://insecure.example.com/shot.png')).toBe(false);
     expect(isSafeMarkdownImageUrl('javascript:alert(1)')).toBe(false);
@@ -205,6 +205,7 @@ describe('MarkdownBody (docMode)', () => {
     const html = renderToStaticMarkup(createElement(Bubble, { message: withAttachment, self: false, layout: 'row' }));
     expect(html).toContain('data-image-preview-trigger="true"');
     expect(html).toContain('src="https://cdn.example.com/mockup.png"');
+    expect(html).toContain('referrerPolicy="no-referrer"');
     expect(html).toContain('Download');
   });
 });
