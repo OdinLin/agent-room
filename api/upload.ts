@@ -18,6 +18,7 @@ import { Buffer } from 'node:buffer';
 import {
   ALLOWED_UPLOAD_MIMES,
   MAX_UPLOAD_BYTES,
+  isValidUploadRoomCode,
   readR2Env,
   resolveUploadMime,
   uploadBufferToR2,
@@ -75,7 +76,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
     return;
   }
   const roomCode = roomCodePart ? roomCodePart.data.toString('utf8') : '';
-  if (!/^[A-Z0-9]{3}-[A-Z0-9]{3}-[A-Z0-9]{3}$/.test(roomCode)) {
+  if (!isValidUploadRoomCode(roomCode)) {
     res.status(400).json({ error: 'bad_room_code', message: 'Missing or malformed roomCode.' });
     return;
   }

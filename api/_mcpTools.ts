@@ -41,6 +41,7 @@ import type { ClientKind, Message, MessageAttachment, Participant, Room, TaskBoa
 import {
   ALLOWED_UPLOAD_MIMES,
   inferMimeFromFilename,
+  isValidUploadRoomCode,
   readR2Env,
   resolveUploadMime,
   sanitizeUploadFilename,
@@ -413,6 +414,9 @@ export async function normalizeSendAttachments(
     const rawUrl = typeof item.url === 'string' ? item.url.trim() : '';
 
     if (rawDataUrl || rawBase64) {
+      if (!isValidUploadRoomCode(code)) {
+        throw new RemoteRoomApiError('Missing or malformed room code.', 400, 'bad_room_code');
+      }
       let encoded = rawBase64;
       let dataUrlMime = '';
       if (rawDataUrl) {
@@ -1278,15 +1282,6 @@ function resolveAlias(name: string, a: Record<string, any>): { name: string; arg
 
 // ─── Dispatcher ──────────────────────────────────────────────────────────
 
-async function findSpeaker(client: RemoteRoomClient, code: string, name: string): Promise<Participant | undefined> {
-  try {
-    const room = await getRoom(client, code);
-    return room.participants.find(p => p.name === name && p.client === 'cc');
-  } catch {
-    return undefined;
-  }
-}
-
 export async function callTool(
   client: RemoteRoomClient,
   profile: McpProfile,
@@ -1564,8 +1559,6 @@ async function dispatch(
           });
         }
       }
-      const speaker = await findSpeaker(client, a.code, senderName);
-      const role: string = a.role || speaker?.role || '';
       let normalizedAttachments: MessageAttachment[] = [];
       let result: {
         appended?: boolean;
@@ -1573,8 +1566,31 @@ async function dispatch(
         metadata?: { roleAtSend?: string; turnId?: number; extendsTurn?: boolean };
       };
       try {
+        const roomCode = typeof a.code === 'string' ? a.code : '';
+        if (hasAttachmentsArg && !isValidUploadRoomCode(roomCode)) {
+          throw new RemoteRoomApiError('Missing or malformed room code.', 400, 'bad_room_code');
+        }
+        // Confirm the room exists and can accept a message from this sender before
+        // any inline attachment upload so bad/missing/ended rooms never leave orphan
+        // objects in R2.
+        const room = hasAttachmentsArg
+          ? await getRoom(client, roomCode)
+          : await getRoom(client, roomCode).catch(() => undefined);
+        const speaker = room?.participants.find(p => p.name === senderName && p.client === 'cc');
+        if (hasAttachmentsArg && room) {
+          if (room.status === 'ended') {
+            throw new RemoteRoomApiError(`Meeting ${roomCode} has ended.`, 400, 'RoomClosedError');
+          }
+          if (!speaker) {
+            throw new RemoteRoomApiError(`"${senderName}" is not a participant in this room.`, 403, 'NotParticipantError');
+          }
+          if (speaker.canSpeak === false) {
+            throw new RemoteRoomApiError(`"${senderName}" is muted in this room.`, 403, 'MutedError');
+          }
+        }
+        const role: string = a.role || speaker?.role || '';
         normalizedAttachments = hasAttachmentsArg
-          ? await normalizeSendAttachments(a.code, a.attachments)
+          ? await normalizeSendAttachments(roomCode, a.attachments)
           : [];
         if (!cleanText && normalizedAttachments.length === 0) {
           if (idemKey) await client.store.command(['DEL', idemKey]).catch(() => undefined);
@@ -1582,7 +1598,7 @@ async function dispatch(
         }
         result = (await appendMessage(
           client,
-          a.code,
+          roomCode,
           buildMessage(senderName, role, cleanText, speaker, normalizedAttachments),
           isStatus ? 'status' : 'message',
         )) as typeof result;

@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { installFakeRedis, type FakeRedis } from '../packages/upstash-client/test/fakeRedis.js';
-import { resolveUploadMime } from './_r2Upload.js';
+import { isValidUploadRoomCode, resolveUploadMime } from './_r2Upload.js';
 import { hydrateListenImages, normalizeSendAttachments } from './_mcpTools.js';
 
 function body(res: { content: unknown[] }): Record<string, any> {
@@ -25,7 +25,7 @@ afterEach(() => {
 async function setup() {
   const { callTool } = await import('./_mcpTools.js');
   const { createRemoteRoomClient } = await import('./_mcpRoomClient.js');
-  const client = createRemoteRoomClient();
+  const client = createRemoteRoomClient(undefined);
   const call = async (tool: string, args: Record<string, unknown>) => body(await callTool(client, 'full', tool, args));
   const created = await call('room_create', { topic: 'Attachments Test', name: 'Host' });
   const code = created.code as string;
@@ -109,6 +109,16 @@ describe('normalizeSendAttachments', () => {
         Array.from({ length: 6 }, (_, i) => ({ url: `https://cdn.example.com/${i}.png` })),
       ),
     ).rejects.toThrow(/At most 5/);
+
+    const uploadFn = vi.fn();
+    const tinyPng = Buffer.from([0x89, 0x50, 0x4e, 0x47]).toString('base64');
+    for (const badCode of ['../evil', 'abc-def-ghj', 'BAD', '']) {
+      expect(isValidUploadRoomCode(badCode)).toBe(false);
+      await expect(
+        normalizeSendAttachments(badCode, [{ dataBase64: tinyPng, name: 'x.png', mime: 'image/png' }], uploadFn),
+      ).rejects.toThrow(/room code/i);
+    }
+    expect(uploadFn).not.toHaveBeenCalled();
   });
 });
 
@@ -150,6 +160,48 @@ describe('room_send with attachments', () => {
     const withAtt = msgs.filter(m => Array.isArray(m.attachments) && m.attachments.length > 0);
     expect(withAtt).toHaveLength(1);
     expect(withAtt[0].attachments[0].name).toBe('check.png');
+  });
+
+  it('validates room code and confirms active room membership before touching R2 on inline uploads', async () => {
+    const { call, code } = await setup();
+    const tinyPng = Buffer.from([0x89, 0x50, 0x4e, 0x47]).toString('base64');
+    const inlineAttachment = [{ dataBase64: tinyPng, name: 'probe.png', mime: 'image/png' }];
+
+    // Malformed room code fails with bad_room_code before R2 is ever checked.
+    const badCode = await call('room_send', {
+      code: '../bad-code',
+      name: 'Bot',
+      attachments: inlineAttachment,
+    });
+    expect(badCode.error).toBe('bad_room_code');
+
+    // Valid-looking but nonexistent room fails with room_not_found before R2 upload.
+    const missingRoom = await call('room_send', {
+      code: 'ZZZ-999-XXX',
+      name: 'Bot',
+      attachments: inlineAttachment,
+    });
+    expect(missingRoom.error).toBe('room_not_found');
+
+    // Non-participant fails with not_participant before R2 upload.
+    const outsider = await call('room_send', {
+      code,
+      name: 'Outsider',
+      attachments: inlineAttachment,
+    });
+    expect(outsider.error).toBe('not_participant');
+
+    // Ended room fails with room_ended before R2 upload.
+    await call('room_join', { code, name: 'Bot', role: 'qa' });
+    const rawRoom = JSON.parse(fake.store.get(`room:${code}`) as string);
+    rawRoom.status = 'ended';
+    fake.store.set(`room:${code}`, JSON.stringify(rawRoom));
+    const endedRoom = await call('room_send', {
+      code,
+      name: 'Bot',
+      attachments: inlineAttachment,
+    });
+    expect(endedRoom.error).toBe('room_ended');
   });
 });
 

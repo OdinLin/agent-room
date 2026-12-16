@@ -7,6 +7,11 @@ import { randomUUID } from 'node:crypto';
 import type { MessageAttachment } from '@agent-room/shared';
 
 export const MAX_UPLOAD_BYTES = 10 * 1024 * 1024; // 10 MB
+export const UPLOAD_ROOM_CODE_RE = /^[A-Z0-9]{3}-[A-Z0-9]{3}-[A-Z0-9]{3}$/;
+
+export function isValidUploadRoomCode(code: string): boolean {
+  return UPLOAD_ROOM_CODE_RE.test(code);
+}
 
 export const ALLOWED_UPLOAD_MIMES = new Set([
   'image/png',
@@ -138,6 +143,9 @@ export async function uploadBufferToR2(
   env: R2Env,
   input: UploadBufferInput,
 ): Promise<MessageAttachment> {
+  if (!isValidUploadRoomCode(input.roomCode)) {
+    throw new Error(`Invalid roomCode for R2 upload: "${input.roomCode}".`);
+  }
   const id = randomUUID();
   const safeName = sanitizeUploadFilename(input.filename, undefined, input.mime);
   const key = `rooms/${input.roomCode}/${id}/${safeName}`;
